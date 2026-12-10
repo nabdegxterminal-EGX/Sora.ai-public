@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sora - Cybersecurity Engineering Suite</title>
+    <meta name="description" content="Professional cybersecurity development suite, vulnerability auditing, cryptographic tools, and resilient code generation." />
+    <meta property="og:title" content="Sora - Cybersecurity Engineering Suite" />
+    <meta property="og:description" content="Professional cybersecurity development suite, vulnerability auditing, cryptographic tools, and resilient code generation." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Sora" />
+    <meta property="og:image" content="https://sora.sora-ai.workers.dev/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:image" content="https://sora.sora-ai.workers.dev/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=2" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png?v=2" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-192.png?v=2" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Sora" />
+    <meta name="theme-color" content="#000000" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-black text-slate-100 antialiased">
+    <div id="root"></div>
+    <script>
+      (function () {
+        var ar = false;
+        try {
+          var m = document.cookie.match(/(?:^|;\s*)lang=([^;]+)/);
+          ar = m ? m[1].indexOf('ar') === 0 : false;
+          var ls = localStorage.getItem('sora_lang') || localStorage.getItem('lang') || '';
+          ar = ar || ls.indexOf('ar') === 0;
+        } catch (e) {}
+        if (ar) {
+          var link = document.querySelector('link[rel="manifest"]');
+          if (link) link.setAttribute('href', '/manifest-ar.webmanifest');
+        }
+        if ('serviceWorker' in navigator) {
+          window.addEventListener('load', function () {
+            navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () {});
+          });
+        }
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Sora agent",
+  "version": "1.0.0",
+  "description": "Lets Sora run tasks in your own browser. It never reads your passwords or cookies.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Sora agent"
+  },
+  "externally_connectable": {
+    "matches": [
+      "https://sora.sora-ai.workers.dev/*"
+    ]
+  },
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnA1rLhStRvtesCUmfRqT4QrHi0z62VCjU7FxzHQt7qHk3H/ByCImMDWUK8d2kDExAB88sh5yYR1v+zHceZqSKVV4iOw5q+8Zh00tkpCAl5ScJzmvjKnjCLdd3CU0Hyg6v0nUwVcKtkc7Z073oTj5BRuDLn5YsDDTg0Xu0Af8t4ctmo5v7/8k/QoPb+kYGT6JZfA5PENjwIb6V5mcE3LieDMfTp90g7/gLGYeWRx4QIFFKEArfeFrS7Zdmy0XmDZcggoWk/Rlilj8GVi1aNy8JZ7zYtvbn92S4YSSgcFXke2zXb4WXr352s/ijDb5LF6neLXxSXU9sW/hgGapWQKFjwIDAQAB"
+}

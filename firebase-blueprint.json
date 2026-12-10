@@ -1,0 +1,62 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile with chosen username and plan",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "maxLength": 50 },
+        "email": { "type": "string", "maxLength": 100 },
+        "initial": { "type": "string", "maxLength": 5 },
+        "plan": { "type": "string", "maxLength": 30 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["displayName", "email"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "Conversational chat session transcript header",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "timestamp": { "type": "string", "maxLength": 50 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "title"]
+    },
+    "VaultSnippet": {
+      "title": "VaultSnippet",
+      "description": "AES-GCM encrypted or plaintext code snippet",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 150 },
+        "language": { "type": "string", "maxLength": 30 },
+        "code": { "type": "string", "maxLength": 50000 },
+        "isEncrypted": { "type": "boolean" },
+        "isPinned": { "type": "boolean" },
+        "lineCount": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "title", "language", "code"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Private user profile documents"
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "ChatSession" },
+      "description": "User conversational chat sessions"
+    },
+    "/users/{userId}/vault/{snippetId}": {
+      "schema": { "$ref": "VaultSnippet" },
+      "description": "User encrypted or pinned code snippets"
+    }
+  }
+}

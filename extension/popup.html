@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { width: 320px; margin:0; padding:14px; background:#0a0a0a; color:#f4f4f4; font-family: ui-sans-serif, system-ui, "Segoe UI", Tahoma, Arial, sans-serif; font-size:13px; }
+  h1 { font-size:15px; margin:0 0 10px; }
+  label { display:block; color:#9a9a9a; margin:8px 0 4px; font-size:12px; }
+  input { width:100%; box-sizing:border-box; background:#0a0a0a; color:#f4f4f4; border:1px solid #333; border-radius:8px; padding:8px; font:inherit; }
+  button { width:100%; margin-top:10px; background:#f4f4f4; color:#0a0a0a; border:0; border-radius:8px; padding:9px; font:inherit; font-weight:600; cursor:pointer; }
+  button.ghost { background:transparent; color:#f4f4f4; border:1px solid #3a3a3a; font-weight:500; }
+  .pill { display:inline-block; font-size:11px; padding:3px 8px; border-radius:999px; border:1px solid #444; color:#aaa; }
+  .pill.on { border-color:#fff; color:#fff; }
+  .muted { color:#8a8a8a; font-size:11px; line-height:1.6; margin-top:10px; }
+  code { background:#1b1b1b; padding:1px 5px; border-radius:4px; font-size:11px; }
+</style>
+</head>
+<body>
+  <h1>Sora agent</h1>
+  <span id="state" class="pill">مش متوصل</span>
+
+  <div id="setup">
+    <label>عنوان Sora</label>
+    <input id="apiBase" type="text" placeholder="https://sora.sora-ai.workers.dev" />
+    <label>كود الربط</label>
+    <input id="code" type="text" placeholder="ABC123" maxlength="8" />
+    <button id="connect">اربط</button>
+  </div>
+
+  <div id="paired" style="display:none">
+    <p id="status" class="muted"></p>
+    <button id="open" class="ghost">افتح صفحة Sora agent</button>
+    <button id="disconnect" class="ghost">افصل الجهاز</button>
+  </div>
+
+  <p class="muted">الإضافة بتنفذ الخطوات في متصفحك وترجع نص الصفحة واللينكات بس. مش بتقرا الباسوردات ولا الكوكيز.</p>
+  <p class="muted">ID: <code id="extId"></code></p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

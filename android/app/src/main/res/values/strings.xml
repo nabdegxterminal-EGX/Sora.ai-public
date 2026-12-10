@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sora</string>
+    <string name="login_tagline">Cybersecurity engineering console</string>
+    <string name="email">Email</string>
+    <string name="password">Password</string>
+    <string name="sign_in">Sign in</string>
+    <string name="create_account">Create account</string>
+    <string name="switch_to_signup">New here? Create an account</string>
+    <string name="switch_to_signin">Already have an account? Sign in</string>
+    <string name="message_hint">Message Sora…</string>
+    <string name="chats">Chats</string>
+    <string name="new_chat">New chat</string>
+    <string name="sign_out">Sign out</string>
+    <string name="no_chats">No saved chats yet.</string>
+    <string name="empty_chat">Ask Sora anything.</string>
+    <string name="delete">Delete</string>
+    <string name="delete_chat">Delete this chat?</string>
+    <string name="cancel">Cancel</string>
+    <string name="send">Send</string>
+    <string name="language">العربية</string>
+    <string name="open_chats">Open chats</string>
+    <string name="thinking">…</string>
+    <string name="error_generic">Something went wrong. Try again.</string>
+    <string name="continue_with_google">Continue with Google</string>
+    <string name="or_label">OR</string>
+    <string name="forgot_password">Forgot password?</string>
+    <string name="reset_sent">Reset link sent to %1$s</string>
+    <string name="chats_loading">Loading chats…</string>
+    <string name="tap_to_retry">Tap to try again</string>
+    <string name="pinned">Pinned</string>
+    <string name="recent">Recent</string>
+    <string name="today">Today</string>
+    <string name="yesterday">Yesterday</string>
+    <string name="last_7_days">Previous 7 days</string>
+    <string name="older">Older</string>
+    <string name="search_chats">Search chats</string>
+    <string name="pin">Pin</string>
+    <string name="unpin">Unpin</string>
+    <string name="profile">Account</string>
+</resources>

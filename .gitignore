@@ -1,0 +1,22 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.test-build/
+
+# local dev only
+.dev.vars
+.wrangler/
+dist2/
+wrangler.test.json
+
+# signing material and local secrets: never commit these
+*.jks
+*.keystore
+*.p12
+android/keystore/
+keystore.properties

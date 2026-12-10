@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="login_tagline">منصة هندسة الأمن السيبراني</string>
+    <string name="email">البريد الإلكتروني</string>
+    <string name="password">كلمة المرور</string>
+    <string name="sign_in">تسجيل الدخول</string>
+    <string name="create_account">إنشاء حساب</string>
+    <string name="switch_to_signup">أول مرة هنا؟ أنشئ حساب</string>
+    <string name="switch_to_signin">عندك حساب؟ سجّل الدخول</string>
+    <string name="message_hint">اكتب لسورا…</string>
+    <string name="chats">المحادثات</string>
+    <string name="new_chat">محادثة جديدة</string>
+    <string name="sign_out">تسجيل الخروج</string>
+    <string name="no_chats">مفيش محادثات محفوظة لسه.</string>
+    <string name="empty_chat">اسأل سورا أي حاجة.</string>
+    <string name="delete">حذف</string>
+    <string name="delete_chat">تحذف المحادثة دي؟</string>
+    <string name="cancel">إلغاء</string>
+    <string name="send">إرسال</string>
+    <string name="language">English</string>
+    <string name="open_chats">المحادثات</string>
+    <string name="thinking">…</string>
+    <string name="error_generic">حصلت مشكلة. جرّب تاني.</string>
+    <string name="continue_with_google">الدخول بجوجل</string>
+    <string name="or_label">أو</string>
+    <string name="forgot_password">نسيت كلمة المرور؟</string>
+    <string name="reset_sent">اتبعتلك لينك إعادة التعيين على %1$s</string>
+    <string name="chats_loading">بيحمّل المحادثات…</string>
+    <string name="tap_to_retry">اضغط للمحاولة تاني</string>
+    <string name="pinned">مثبتة</string>
+    <string name="recent">الأخيرة</string>
+    <string name="today">النهاردة</string>
+    <string name="yesterday">إمبارح</string>
+    <string name="last_7_days">آخر 7 أيام</string>
+    <string name="older">أقدم</string>
+    <string name="search_chats">ابحث في المحادثات</string>
+    <string name="pin">ثبّت</string>
+    <string name="unpin">شيل التثبيت</string>
+    <string name="profile">الحساب</string>
+</resources>

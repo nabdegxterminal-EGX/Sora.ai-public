@@ -13,6 +13,8 @@
   .pill.on { border-color:#fff; color:#fff; }
   .muted { color:#8a8a8a; font-size:11px; line-height:1.6; margin-top:10px; }
   code { background:#1b1b1b; padding:1px 5px; border-radius:4px; font-size:11px; }
+  .site { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 0; border-bottom:1px solid #1e1e1e; font-size:12px; color:#cfcfcf; }
+  .site button { width:auto; margin:0; padding:4px 8px; font-size:11px; background:transparent; color:#bbb; border:1px solid #3a3a3a; font-weight:500; }
 </style>
 </head>
 <body>
@@ -29,8 +31,16 @@
 
   <div id="paired" style="display:none">
     <p id="status" class="muted"></p>
+    <div id="perm" style="display:none">
+      <p id="permText" class="muted"></p>
+      <button id="allow">اسمح للموقع</button>
+    </div>
     <button id="open" class="ghost">افتح صفحة Sora agent</button>
     <button id="disconnect" class="ghost">افصل الجهاز</button>
+    <div id="sites" style="display:none">
+      <label>المواقع المسموحة</label>
+      <div id="siteList"></div>
+    </div>
   </div>
 
   <p class="muted">الإضافة بتنفذ الخطوات في متصفحك وترجع نص الصفحة واللينكات بس. مش بتقرا الباسوردات ولا الكوكيز.</p>

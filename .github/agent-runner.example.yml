@@ -1,0 +1,44 @@
+name: Sora agent runner
+
+# Free server-side browser for Sora agent mode.
+# The Worker never calls GitHub: this job wakes on a schedule (or by hand), asks the Worker for a
+# queued task, runs it with headless Chromium, and posts each observation back. No token needed.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sora-agent-runner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright Chromium
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      - name: Run queued agent tasks
+        env:
+          SORA_WORKER_URL: ${{ secrets.SORA_WORKER_URL }}
+          AGENT_RUNNER_SECRET: ${{ secrets.AGENT_RUNNER_SECRET }}
+        run: |
+          cd /tmp/pw
+          cp "$GITHUB_WORKSPACE/scripts/agent-runner.mjs" ./agent-runner.mjs
+          node agent-runner.mjs

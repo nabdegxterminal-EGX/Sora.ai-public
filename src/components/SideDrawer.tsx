@@ -26,10 +26,10 @@ import {
   LogIn,
   ChevronDown,
   LogOut,
-  FolderOpen,
   Pencil,
   FolderPlus,
-  Settings as SettingsIcon
+  Settings as SettingsIcon,
+  ShieldCheck
 } from 'lucide-react';
 import { ChatMessage } from './ConversationView';
 import { langIsAr, toggleLang } from '../lib/appI18n';
@@ -37,7 +37,7 @@ import { CodeVaultManager } from './CodeVaultManager';
 import { Share2, Images } from 'lucide-react';
 import { saveChatToD1 } from '../lib/d1Chats';
 import { loadMessagesFromIDB } from '../utils/indexedDb';
-import { ImageHistoryModal, EXTRAS_TEXT, createShareLink, stopShareLink, copyText } from './SoraExtras';
+import { EXTRAS_TEXT, createShareLink, stopShareLink, copyText } from './SoraExtras';
 
 // Language of the auth UI (set by the Worker's `lang` cookie) so the logout control matches it.
 const SORA_LANG_AR = (() => {
@@ -70,8 +70,12 @@ interface SideDrawerProps {
   onDeleteSession?: (id: string) => void;
   onRenameSession?: (id: string, title: string) => void;
   onMoveSession?: (id: string, project: string) => void;
-  onOpenLibrary?: () => void;
+  onOpenImages?: () => void;
   onOpenSettings?: () => void;
+  /** True only when the session the server issued carries the admin flag. Never a local flag. */
+  isStaff?: boolean;
+  /** Set by the server session, never by anything typed: the owner account gets a badge. */
+  isOwner?: boolean;
   onClearAllSessions?: () => void;
   onNewChat: () => void;
   theme: 'light' | 'dark';
@@ -140,8 +144,10 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   onDeleteSession,
   onRenameSession,
   onMoveSession,
-  onOpenLibrary,
+  onOpenImages,
   onOpenSettings,
+  isStaff = false,
+  isOwner = false,
   onClearAllSessions,
   onNewChat,
   theme,
@@ -172,12 +178,13 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   const [inputDirective, setInputDirective] = useState(currentPersona);
   const [inlineEditingUsername, setInlineEditingUsername] = useState(false);
   const [tempUsername, setTempUsername] = useState(user.name);
-  const [imagesOpen, setImagesOpen] = useState(false);
   const [modulesOpen, setModulesOpen] = useState(true);
   const [query, setQuery] = useState('');
   const [chatsOpen, setChatsOpen] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<ChatSession | null>(null);
+  // Deleting is permanent and happens on the server, so it gets a second, explicit step.
+  const [confirmDelete, setConfirmDelete] = useState<ChatSession | null>(null);
   const [renameTarget, setRenameTarget] = useState<ChatSession | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [contentHits, setContentHits] = useState<Set<string>>(new Set());
@@ -271,12 +278,6 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
         onClick={onClose}
       />
 
-      <ImageHistoryModal
-        open={imagesOpen}
-        onClose={() => setImagesOpen(false)}
-        isDark={isDark}
-        onRegenerate={onQuickAction ? (prompt: string) => { setImagesOpen(false); onClose(); onQuickAction('/image ' + prompt); } : undefined}
-      />
       {shareToast && (
         <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[80] max-w-[92vw] rounded-xl bg-neutral-900 text-white text-xs px-3 py-2 shadow-xl border border-neutral-700 flex items-center gap-3">
           <span className="break-all">{shareToast.text}</span>
@@ -309,8 +310,13 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
               <ChevronsLeft className="w-4 h-4" />
             </button>
 
-            <span className="flex-1 text-center text-[15px] font-semibold truncate">
-              {user.name || (langIsAr() ? 'حسابك' : 'Your account')}
+            <span className="flex-1 flex items-center justify-center gap-1.5 text-[15px] font-semibold truncate">
+              <span className="truncate">{user.name || (langIsAr() ? 'حسابك' : 'Your account')}</span>
+              {(isOwner || isStaff) && (
+                <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${isOwner ? (isDark ? 'bg-amber-400 text-black' : 'bg-amber-500 text-white') : (isDark ? 'bg-neutral-700 text-neutral-100' : 'bg-slate-200 text-slate-800')}`}>
+                  {isOwner ? (langIsAr() ? 'المالك' : 'Owner') : (langIsAr() ? 'أدمن' : 'Admin')}
+                </span>
+              )}
             </span>
 
             <span
@@ -325,22 +331,33 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
 
           {/* Menu card: the reference puts its four entries in one white card */}
           <div className={`rounded-2xl overflow-hidden ${isDark ? 'bg-neutral-900' : 'bg-white border border-neutral-200'}`}>
-            <button onClick={() => { onOpenLibrary?.(); onClose(); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100'}`}>
-              <FolderOpen className="w-4 h-4 text-neutral-400" />
-              <span>{langIsAr() ? 'المكتبة' : 'Library'}</span>
+            <button onClick={() => { onOpenImages?.(); onClose(); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100'}`}>
+              <Images className="w-4 h-4 text-neutral-400" />
+              <span>{langIsAr() ? 'استوديو سورا' : 'Sora Studio'}</span>
             </button>
             <button onClick={() => { setActiveTab('vault'); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100'}`}>
               <Shield className="w-4 h-4 text-neutral-400" />
               <span>{langIsAr() ? 'خزنة الأكواد' : 'Code vault'}</span>
             </button>
-            <button onClick={() => { setImagesOpen(true); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100'}`}>
-              <Images className="w-4 h-4 text-neutral-400" />
-              <span>{langIsAr() ? 'الصور' : 'Images'}</span>
-            </button>
-            <button onClick={() => { onOpenSettings?.(); onClose(); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'}`}>
+            <button onClick={() => { onOpenSettings?.(); onClose(); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isStaff ? (isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100') : ''}`}>
               <SettingsIcon className="w-4 h-4 text-neutral-400" />
               <span>{langIsAr() ? 'الإعدادات' : 'Settings'}</span>
             </button>
+            {/* Doors to the two owner pages. Both are server-rendered pages of their own, and both
+                are refused by the worker unless the signed session carries the admin flag, so this
+                row is only a shortcut: hiding it changes nothing about who may open them. */}
+            {isStaff && (
+              <>
+                <button onClick={() => { window.location.assign('/admin'); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'} ${isDark ? 'border-b border-neutral-800' : 'border-b border-neutral-100'}`}>
+                  <ShieldCheck className="w-4 h-4 text-neutral-400" />
+                  <span>{langIsAr() ? 'لوحة الإدارة' : 'Admin panel'}</span>
+                </button>
+                <button onClick={() => { window.location.assign('/feedback'); }} className={`w-full flex items-center justify-between px-4 py-3.5 text-[14px] ${isDark ? 'hover:bg-neutral-800' : 'hover:bg-neutral-50'}`}>
+                  <MessageSquare className="w-4 h-4 text-neutral-400" />
+                  <span>{langIsAr() ? 'الملاحظات' : 'Feedback'}</span>
+                </button>
+              </>
+            )}
           </div>
 
           {/* Modules: the security workspaces, in the sidebar where the spec puts them */}
@@ -890,12 +907,48 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
               </button>
 
               <div className="text-[10px] text-neutral-400 text-center font-mono">
-                Project: ultra-matter-blvvl
+                Project: your-firebase-project
               </div>
             </div>
           )}
         </div>
       </div>
+      {/* Deleting a conversation removes it from the server for this account, for good. */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-[80]" onClick={() => setConfirmDelete(null)}>
+          <div className="absolute inset-0 bg-black/50" />
+          <div
+            className={`absolute bottom-0 inset-x-0 rounded-t-2xl p-5 pb-6 ${isDark ? 'bg-[#141414] text-neutral-100' : 'bg-white text-neutral-900'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-neutral-400/50" />
+            <p className="text-[15px] font-semibold mb-1">
+              {langIsAr() ? 'حذف المحادثة نهائيًا؟' : 'Delete this conversation for good?'}
+            </p>
+            <p className={'text-[13px] leading-relaxed mb-4 ' + (isDark ? 'text-neutral-400' : 'text-neutral-500')}>
+              {langIsAr()
+                ? 'هتتشال من السيرفر ومعاها رسايلها، ومش هترجع لو سجلت خروج ودخلت تاني، ومش هتظهر على أي جهاز تاني. مفيش تراجع.'
+                : 'It is removed from the server with its messages, it will not come back when you sign out and in, and no other device will see it. This cannot be undone.'}
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setConfirmDelete(null)}
+                className={`flex-1 py-3 rounded-xl text-[14px] font-medium ${isDark ? 'bg-white/10' : 'bg-black/5'}`}
+              >
+                {langIsAr() ? 'سيبها' : 'Keep it'}
+              </button>
+              <button
+                onClick={() => { const target = confirmDelete; setConfirmDelete(null); if (target) onDeleteSession?.(target.id); }}
+                className="flex-1 py-3 rounded-xl text-[14px] font-semibold text-white"
+                style={{ background: '#dc2626' }}
+              >
+                {langIsAr() ? 'امسح نهائي' : 'Delete for good'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Row menu: the reference puts delete / rename / unpin / move in a bottom sheet */}
       {rowMenu && (
         <div className="fixed inset-0 z-[70]" onClick={() => setRowMenu(null)}>
@@ -907,7 +960,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
             <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-neutral-400/50" />
             {onDeleteSession && (
               <button
-                onClick={() => { onDeleteSession(rowMenu.id); setRowMenu(null); }}
+                onClick={() => { setConfirmDelete(rowMenu); setRowMenu(null); }}
                 className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl text-[15px]"
                 style={{ color: '#ef4444' }}
               >

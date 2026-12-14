@@ -51,6 +51,41 @@ function readAsText(file: File): Promise<string> {
 }
 
 // Turn picked/dropped/pasted files into attachments, skipping the ones that break the limits.
+/** True for a PDF, by extension or by type. */
+export function isPdfFile(file: { name?: string; type?: string }): boolean {
+  return /\.pdf$/i.test(String(file?.name || '')) || /^application\/pdf$/i.test(String(file?.type || ''));
+}
+
+/**
+ * The text of a PDF, read in the browser with the same pdf.js the PDF tab uses. Only text leaves the
+ * device: the file itself is never uploaded, which is why the page count is capped.
+ */
+export async function pdfText(file: File, maxPages = 30): Promise<string> {
+  try {
+    const pdfjs: any = await import('pdfjs-dist');
+    try {
+      const worker: any = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+      pdfjs.GlobalWorkerOptions.workerSrc = worker.default || worker;
+    } catch {
+      // no worker: pdf.js falls back to the main thread
+    }
+    const data = new Uint8Array(await file.arrayBuffer());
+    const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
+    const pages = Math.min(doc.numPages, maxPages);
+    const parts: string[] = [];
+    for (let n = 1; n <= pages; n += 1) {
+      const page = await doc.getPage(n);
+      const content = await page.getTextContent();
+      const text = (content.items || []).map((item: any) => String(item.str || '')).join(' ').replace(/\s+/g, ' ').trim();
+      if (text) parts.push(`[page ${n}] ${text}`);
+    }
+    const note = doc.numPages > pages ? `\n[only the first ${pages} of ${doc.numPages} pages were read]` : '';
+    return (parts.join('\n\n') + note).slice(0, MAX_TEXT_CHARS);
+  } catch {
+    return '';
+  }
+}
+
 export async function filesToAttachments(
   files: File[],
   room: number
@@ -73,6 +108,11 @@ export async function filesToAttachments(
       let text: string | undefined;
       if (kind === 'file' && (TEXT_FILE_RE.test(file.name) || /^text\//i.test(file.type))) {
         text = (await readAsText(file)).slice(0, MAX_TEXT_CHARS);
+      } else if (kind === 'file' && isPdfFile(file)) {
+        // A PDF has no text to read line by line, so its pages are read here and sent as text.
+        const extracted = await pdfText(file);
+        if (extracted) text = extracted;
+        else errors.push(`${file.name}: the pages had no readable text (a scan needs a screenshot instead).`);
       }
       attachments.push({
         id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,

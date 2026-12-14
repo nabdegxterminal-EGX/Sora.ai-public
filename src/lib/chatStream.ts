@@ -10,16 +10,18 @@ export interface StreamMeta {
 
 export type StreamResult =
   | { ok: true; meta: StreamMeta; text: string }
-  | { ok: false; error: string; provider?: string; text: string };
+  | { ok: false; error: string; provider?: string; text: string; aborted?: boolean };
 
 export async function streamChat(
   body: Record<string, unknown>,
-  onDelta: (piece: string) => void
+  onDelta: (piece: string) => void,
+  signal?: AbortSignal
 ): Promise<StreamResult> {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...body, stream: true })
+    body: JSON.stringify({ ...body, stream: true }),
+    signal
   });
   const type = res.headers.get('content-type') || '';
   if (!type.includes('text/event-stream') || !res.body) {
@@ -32,11 +34,13 @@ export async function streamChat(
   }
 
   const reader = res.body.getReader();
+  // The stop control aborts the request; keep whatever text already arrived.
   const dec = new TextDecoder();
   let buf = '';
   let text = '';
   let meta: StreamMeta = {};
   let failure = '';
+  try {
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -64,6 +68,11 @@ export async function streamChat(
         }
       }
     }
+  }
+  } catch (err) {
+    // AbortError: the person pressed stop, or the page went away.
+    if ((err as { name?: string })?.name === 'AbortError') return { ok: false, aborted: true, text, error: 'stopped' };
+    throw err;
   }
   if (!text && failure) return { ok: false, text, error: failure };
   return { ok: true, text, meta };

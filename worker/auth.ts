@@ -1,6 +1,6 @@
 // Accounts for Sora: email + password on D1, PBKDF2 hashing, signed session cookies,
 // per-IP throttling, and the owner password (APP_PASSWORD) as an admin escape hatch.
-import { ensureSchema, findUserByEmail, createUser, signupsToday, bumpSignups, consumeQuota, type D1Db } from './db.ts';
+import { ensureSchema, findUserByEmail, createUser, signupsToday, bumpSignups, consumeQuota, type D1Db , getSessionEpoch, revokeSessionSig, isSessionRevoked, bumpSessionEpoch } from './db.ts';
 import { seoHead, seoTitle } from './seo.ts';
 
 const COOKIE = 'sora_session';
@@ -32,10 +32,13 @@ export function langOf(req: Request): Lang {
 }
 const langCookie = (lang: Lang) => `${LANG_COOKIE}=${lang}; Path=/; Max-Age=31536000; SameSite=Lax`;
 
-// Public Firebase web config (the API key is public by design, it ships in the client bundle).
+// Your own Firebase web config. These are placeholders: at deploy time they are replaced by the
+// FIREBASE_API_KEY and FIREBASE_PROJECT_ID secrets (see configureFirebase below), so nothing here has
+// to hold a real project. A Firebase web API key is a public identifier, not a secret, but it belongs
+// to the person who owns the project, so this repository ships placeholders and you bring your own.
 export const FB = {
-  apiKey: 'AIzaSyBObJ6E92b8DTwCCczs-1IhGjy1NO2S9tM',
-  projectId: 'ultra-matter-blvvl',
+  apiKey: 'YOUR_FIREBASE_WEB_API_KEY',
+  projectId: 'your-firebase-project',
 };
 export function configureFirebase(apiKey?: string, projectId?: string) {
   if (apiKey && apiKey.trim()) FB.apiKey = apiKey.trim();
@@ -50,6 +53,10 @@ export interface Session {
   /** The owner, and only the owner. An admin is never the owner. */
   owner: boolean;
   exp: number;
+  /** Account epoch at issue time, checked on every authenticated request. */
+  epoch?: number;
+  /** The cookie signature, so a logout can revoke exactly this session. */
+  sig?: string;
 }
 
 // ---------- crypto ----------
@@ -108,12 +115,19 @@ export async function verifyPassword(password: string, stored: string): Promise<
 }
 
 // ---------- sessions ----------
-export async function sessionCookie(secret: string, uid: string, admin: boolean, owner = false): Promise<string> {
+export async function sessionCookie(secret: string, uid: string, admin: boolean, owner = false, epoch = 0): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
-  // The owner flag is signed too, so a session cannot be edited into owner.
-  const payload = `${uid}.${exp}.${admin ? 1 : 0}.${owner ? 1 : 0}`;
+  // The owner flag and the epoch are signed too, so a session cannot be edited into owner and
+  // cannot outlive a password change.
+  const payload = `${uid}.${exp}.${admin ? 1 : 0}.${owner ? 1 : 0}.${Math.max(0, Math.floor(epoch))}`;
   const sig = await sign(secret, `s:${payload}`);
   return `${COOKIE}=${payload}.${sig}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_SECONDS}`;
+}
+
+/** Issues a cookie carrying the account's current epoch, so it can be revoked by bumping that epoch. */
+export async function sessionCookieFor(db: D1Db, secret: string, uid: string, admin: boolean, owner = false): Promise<string> {
+  const epoch = await getSessionEpoch(db, uid);
+  return sessionCookie(secret, uid, admin, owner, epoch);
 }
 export async function readSession(req: Request, secret: string): Promise<Session | null> {
   const raw = req.headers.get('Cookie') || '';
@@ -123,16 +137,26 @@ export async function readSession(req: Request, secret: string): Promise<Session
   const pieces = value.split('.');
   // Four pieces is a session from before the owner flag existed: it is an admin session, not an owner
   // one, so a role granted earlier cannot keep owner powers.
-  if (pieces.length !== 4 && pieces.length !== 5) return null;
-  const [uid, expRaw, adminRaw, sig] = pieces;
-  const ownerRaw = pieces.length === 5 ? pieces[3] : '0';
-  const signature = pieces.length === 5 ? pieces[4] : pieces[3];
-  if (!uid || !/^\d+$/.test(expRaw)) return null;
+  if (pieces.length !== 4 && pieces.length !== 5 && pieces.length !== 6) return null;
+  const [uid, expRaw, adminRaw] = pieces;
+  // Layouts: 4 pieces (no owner, no epoch), 5 pieces (owner, no epoch), 6 pieces (owner and epoch).
+  const ownerRaw = pieces.length >= 5 ? pieces[3] : '0';
+  const epochRaw = pieces.length === 6 ? pieces[4] : '0';
+  const signature = pieces[pieces.length - 1];
+  if (!uid || !/^\d+$/.test(expRaw) || !/^\d+$/.test(epochRaw)) return null;
   const exp = Number(expRaw);
   if (exp < Date.now() / 1000) return null;
-  const expected = await sign(secret, `s:${uid}.${expRaw}.${adminRaw}.${ownerRaw}`);
+  const expected = await sign(secret, `s:${uid}.${expRaw}.${adminRaw}.${ownerRaw}.${epochRaw}`);
   if (!safeEqual(signature, expected)) return null;
-  return { uid, admin: adminRaw === '1' || ownerRaw === '1', owner: ownerRaw === '1', exp };
+  return { uid, admin: adminRaw === '1' || ownerRaw === '1', owner: ownerRaw === '1', exp, epoch: Number(epochRaw), sig: signature };
+}
+
+/** True only while the cookie's epoch still matches the account and the signature is not revoked. */
+export async function sessionUsable(db: D1Db, session: Session): Promise<boolean> {
+  if (!session) return false;
+  if (session.sig && (await isSessionRevoked(db, session.sig))) return false;
+  const current = await getSessionEpoch(db, session.uid);
+  return current === (session.epoch || 0);
 }
 
 // ---------- throttling (per isolate, best effort) ----------
@@ -561,7 +585,7 @@ export async function handleSignIn(req: Request, secret: string, db: D1Db, ip: s
   }
   if (user!.suspended) return fail(t(lang, 'err.suspended'), 403);
   loginFails.delete(ip);
-  return redirect(next, await sessionCookie(secret, user!.id, false));
+  return redirect(next, await sessionCookieFor(db, secret, user!.id, false));
 }
 
 export async function handleSignUp(req: Request, secret: string, db: D1Db, ip: string): Promise<Response> {
@@ -597,10 +621,10 @@ export async function handleSignUp(req: Request, secret: string, db: D1Db, ip: s
   const list = recent(signupHits, ip, HOUR_MS);
   list.push(Date.now());
   signupHits.set(ip, list);
-  return redirect(next, await sessionCookie(secret, user.id, false));
+  return redirect(next, await sessionCookieFor(db, secret, user.id, false));
 }
 
-export async function handleOwner(req: Request, secret: string, ip: string): Promise<Response> {
+export async function handleOwner(req: Request, secret: string, ip: string, db: D1Db): Promise<Response> {
   const url = new URL(req.url);
   const lang = langOf(req);
   const origin = req.headers.get('Origin');
@@ -622,10 +646,19 @@ export async function handleOwner(req: Request, secret: string, ip: string): Pro
     return page({ mode: 'owner', next, lang, error: t(lang, 'err.ownerBad') }, 401);
   }
   ownerFails.delete(`owner:${ip}`);
-  return redirect(next, await sessionCookie(secret, 'owner', true, true));
+  return redirect(next, await sessionCookieFor(db, secret, 'owner', true, true));
 }
 
-export function handleLogout(): Response {
+export async function handleLogout(req: Request, secret: string, db: D1Db): Promise<Response> {
+  // Clear the browser copy and revoke this exact signature server-side, so a copied cookie is dead too.
+  const session = await readSession(req, secret);
+  if (session?.sig) {
+    try {
+      await revokeSessionSig(db, session.sig, session.exp);
+    } catch {
+      // A revocation write failure must not block the user from leaving.
+    }
+  }
   return new Response(null, {
     status: 303,
     headers: { Location: '/login', 'Set-Cookie': `${COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`, 'Cache-Control': 'no-store' },

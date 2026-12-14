@@ -42,11 +42,34 @@ class LoginActivity : AppCompatActivity() {
 
     companion object {
         private const val RC_GOOGLE = 4211
+
+        /** Set when a screen asks for sign-in in context, so the form opens instead of bouncing back. */
+        const val EXTRA_SHOW_FORM = "showSignInForm"
     }
+
+    private var formReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        // A fresh install goes straight into the app as a guest. Signing in is offered in context,
+        // when something actually needs an account, never as a wall at launch.
+        if (prefs.refreshToken.isEmpty() && !intent.getBooleanExtra(EXTRA_SHOW_FORM, false)) {
+            startActivity(Intent(this, MainActivity::class.java))
+            finish()
+            return
+        }
+        if (prefs.refreshToken.isNotEmpty()) {
+            // A stored session goes straight to the chat. Show a plain background while the session is
+            // checked, so the sign-in form never flashes in front of a user who is already signed in.
+            setContentView(android.widget.FrameLayout(this).apply { setBackgroundColor(getColor(R.color.bg)) })
+            restore()
+            return
+        }
+        buildForm()
+    }
+
+    private fun buildForm() {
         setContentView(R.layout.activity_login)
 
         emailField = findViewById(R.id.email)
@@ -57,7 +80,7 @@ class LoginActivity : AppCompatActivity() {
         progress = findViewById(R.id.progress)
 
         submit.setOnClickListener { doAuth() }
-        findViewById<TextView>(R.id.google).setOnClickListener { startGoogle() }
+        findViewById<View>(R.id.google).setOnClickListener { startGoogle() }
         findViewById<TextView>(R.id.forgot).setOnClickListener { doReset() }
         switchMode.setOnClickListener {
             signUpMode = !signUpMode
@@ -66,7 +89,7 @@ class LoginActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.lang).setOnClickListener { toggleLanguage() }
 
         if (prefs.email.isNotEmpty()) emailField.setText(prefs.email)
-        if (prefs.refreshToken.isNotEmpty()) restore()
+        formReady = true
     }
 
     private fun doReset() {
@@ -101,9 +124,22 @@ class LoginActivity : AppCompatActivity() {
     private fun startGoogle() {
         if (busy) return
         errorView.visibility = View.GONE
+        // Google sign-in needs Play Services. Say that plainly instead of failing with a raw code.
+        val status = com.google.android.gms.common.GoogleApiAvailability.getInstance()
+            .isGooglePlayServicesAvailable(this)
+        if (status != com.google.android.gms.common.ConnectionResult.SUCCESS) {
+            showError(getString(R.string.google_needs_play))
+            return
+        }
         setBusy(true)
         googleBusy = true
-        startActivityForResult(googleClient.signInIntent, RC_GOOGLE)
+        try {
+            startActivityForResult(googleClient.signInIntent, RC_GOOGLE)
+        } catch (e: Exception) {
+            googleBusy = false
+            setBusy(false)
+            showError(e.message ?: getString(R.string.error_generic))
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -169,8 +205,20 @@ class LoginActivity : AppCompatActivity() {
                 Api.ensureSession(prefs)
                 runOnUiThread { if (!isFinishing) goMain() }
             } catch (e: Exception) {
+                // Only the server refusing the session ends it. A network failure means the phone
+                // cannot reach the server right now: the stored session stays, and the app opens on
+                // what is already on the device instead of showing a sign-in form.
+                if (e !is Api.ApiException) {
+                    runOnUiThread { if (!isFinishing) goMain() }
+                    return@execute
+                }
                 prefs.refreshToken = ""
-                runOnUiThread { if (!isFinishing) setBusy(false) }
+                runOnUiThread {
+                    if (!isFinishing) {
+                        if (!formReady) buildForm()
+                        setBusy(false)
+                    }
+                }
             }
         }
     }
@@ -213,11 +261,12 @@ class LoginActivity : AppCompatActivity() {
 
     private fun setBusy(value: Boolean) {
         busy = value
+        if (!formReady) return
         progress.visibility = if (value) View.VISIBLE else View.GONE
         submit.isEnabled = !value
         submit.alpha = if (value) 0.5f else 1f
-        findViewById<TextView>(R.id.google).isEnabled = !value
-        findViewById<TextView>(R.id.google).alpha = if (value) 0.5f else 1f
+        findViewById<View>(R.id.google).isEnabled = !value
+        findViewById<View>(R.id.google).alpha = if (value) 0.5f else 1f
     }
 
     private fun goMain() {

@@ -200,13 +200,21 @@ export default function SettingsView({ isDark, onToggleTheme, onOpenAppearance, 
           </div>
         )}
 
-        {/* Sign out, in red */}
+        {/* Sign out is the only destructive row on this screen, so it sits in its own block at the
+            bottom, under its own heading and in red, apart from the settings that change nothing. */}
         {onSignOut && (
-          <div className={card}>
-            <button onClick={onSignOut} className={rowBase + rowHover} style={{ color: '#ef4444' }}>
-              <LogOut className="w-[19px] h-[19px] shrink-0" style={{ color: '#ef4444' }} />
-              <span className="flex-1 text-start">{ar ? 'تسجيل الخروج' : 'Sign out'}</span>
-            </button>
+          <div>
+            <p className={header}>{ar ? 'الحساب' : 'Account'}</p>
+            <div className={card + ' ring-1 ' + (isDark ? 'ring-red-500/25' : 'ring-red-200')}>
+              <button
+                onClick={onSignOut}
+                className={rowBase + (isDark ? ' hover:bg-red-500/10' : ' hover:bg-red-50')}
+                style={{ color: '#ef4444' }}
+              >
+                <LogOut className="w-[19px] h-[19px] shrink-0" style={{ color: '#ef4444' }} />
+                <span className="flex-1 text-start">{ar ? 'تسجيل الخروج' : 'Sign out'}</span>
+              </button>
+            </div>
           </div>
         )}
 

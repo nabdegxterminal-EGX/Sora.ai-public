@@ -72,6 +72,15 @@ export function ensureSchema(db: D1Db): Promise<void> {
            )`,
         ),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day)`),
+        // One row per UTC day for the whole account: the free Workers AI allowance is shared by
+        // every person using the app, so the spend has to be counted once, not per user.
+        db.prepare(
+          `CREATE TABLE IF NOT EXISTS ai_budget (
+             day TEXT PRIMARY KEY,
+             neurons INTEGER NOT NULL DEFAULT 0,
+             images INTEGER NOT NULL DEFAULT 0
+           )`,
+        ),
         db.prepare(
           `CREATE TABLE IF NOT EXISTS accounts (
              uid TEXT PRIMARY KEY,
@@ -80,10 +89,17 @@ export function ensureSchema(db: D1Db): Promise<void> {
              created_at INTEGER NOT NULL,
              last_seen INTEGER NOT NULL,
              is_admin INTEGER NOT NULL DEFAULT 0,
-             suspended INTEGER NOT NULL DEFAULT 0
+             suspended INTEGER NOT NULL DEFAULT 0,
+             session_epoch INTEGER NOT NULL DEFAULT 0
            )`,
         ),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email)`),
+        db.prepare(
+          `CREATE TABLE IF NOT EXISTS revoked_sessions (
+             sig TEXT PRIMARY KEY,
+             exp INTEGER NOT NULL
+           )`,
+        ),
         db.prepare(
           `CREATE TABLE IF NOT EXISTS chats (
              id TEXT PRIMARY KEY,
@@ -105,6 +121,17 @@ export function ensureSchema(db: D1Db): Promise<void> {
            )`,
         ),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_messages ON chat_messages(chat_id, created_at)`),
+        // A conversation the account deleted stays deleted. Without this, a device that still holds a
+        // local copy puts the row straight back the next time it syncs, which looks like the delete
+        // never happened.
+        db.prepare(
+          `CREATE TABLE IF NOT EXISTS deleted_chats (
+             user_id TEXT NOT NULL,
+             chat_id TEXT NOT NULL,
+             deleted_at INTEGER NOT NULL,
+             PRIMARY KEY (user_id, chat_id)
+           )`,
+        ),
       ])
       .then(() => db.exec('ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0').catch(() => undefined))
       .then(() => undefined)
@@ -310,6 +337,7 @@ export async function listChats(db: D1Db, userId: string, limit = 200): Promise<
               (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS messages
          FROM chats c
         WHERE c.user_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM deleted_chats d WHERE d.user_id = c.user_id AND d.chat_id = c.id)
         ORDER BY c.updated_at DESC
         LIMIT ?2`,
     )
@@ -323,7 +351,9 @@ export async function saveChat(
   userId: string,
   chat: { id: string; title?: string | null; createdAt?: number; updatedAt?: number },
   messages: Array<{ id?: string; role: string; content: string; createdAt?: number }>,
-): Promise<void> {
+): Promise<boolean> {
+  // Deleted means deleted: a save for a tombstoned conversation is refused instead of re-creating it.
+  if (await isChatDeleted(db, userId, chat.id)) return false;
   const now = Math.floor(Date.now() / 1000);
   const created = chat.createdAt && chat.createdAt > 0 ? Math.floor(chat.createdAt / 1000) : now;
   const updated = chat.updatedAt && chat.updatedAt > 0 ? Math.floor(chat.updatedAt / 1000) : now;
@@ -351,6 +381,7 @@ export async function saveChat(
       .bind(mid, chat.id, userId, String(m.role || 'user').slice(0, 20), String(m.content || '').slice(0, 20000), ts);
   });
   if (stmts.length) await db.batch(stmts);
+  return true;
 }
 
 export async function getChat(
@@ -358,6 +389,7 @@ export async function getChat(
   userId: string,
   chatId: string,
 ): Promise<{ chat: ChatRow | null; messages: Array<{ role: string; content: string; created_at: number }> }> {
+  if (await isChatDeleted(db, userId, chatId)) return { chat: null, messages: [] };
   const chat = await db
     .prepare('SELECT id, title, created_at, updated_at FROM chats WHERE id = ?1 AND user_id = ?2')
     .bind(chatId, userId)
@@ -370,17 +402,56 @@ export async function getChat(
   return { chat, messages: res.results || [] };
 }
 
-export async function deleteChat(db: D1Db, userId: string, chatId: string): Promise<void> {
-  await db.batch([
+export async function deleteChat(db: D1Db, userId: string, chatId: string): Promise<number> {
+  // Both statements are scoped to the account, so another account's conversation cannot be touched.
+  // The number of removed conversation rows is what tells the caller whether anything happened.
+  const results = await db.batch([
     db.prepare('DELETE FROM chat_messages WHERE chat_id = ?1 AND user_id = ?2').bind(chatId, userId),
     db.prepare('DELETE FROM chats WHERE id = ?1 AND user_id = ?2').bind(chatId, userId),
+    db
+      .prepare('INSERT OR REPLACE INTO deleted_chats (user_id, chat_id, deleted_at) VALUES (?1, ?2, ?3)')
+      .bind(userId, chatId, Math.floor(Date.now() / 1000)),
   ]);
+  const chatRows = results && results.length > 1 ? results[1] : null;
+  return Number(chatRows?.meta?.changes ?? 0);
+}
+
+/** Records that this account deleted this conversation, so nothing can put it back. */
+export async function tombstoneChat(db: D1Db, userId: string, chatId: string): Promise<void> {
+  await db
+    .prepare('INSERT OR REPLACE INTO deleted_chats (user_id, chat_id, deleted_at) VALUES (?1, ?2, ?3)')
+    .bind(userId, chatId, Math.floor(Date.now() / 1000))
+    .run();
+}
+
+/** True when the account deleted this conversation; a save for it is refused. */
+export async function isChatDeleted(db: D1Db, userId: string, chatId: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT chat_id FROM deleted_chats WHERE user_id = ?1 AND chat_id = ?2')
+    .bind(userId, chatId)
+    .first<{ chat_id: string }>();
+  return !!row;
 }
 
 /**
  * Per-account counter kept in D1, so a limit holds across isolates and locations instead of resetting
  * with the process that happened to see the request. Returns true when the account has spent it.
  */
+/** How many times this bucket has been used in the current window, without consuming one. */
+export async function limitUsed(
+  db: D1Db,
+  userId: string,
+  bucket: string,
+  windowMs = 60_000,
+): Promise<number> {
+  const slot = Math.floor(Date.now() / windowMs);
+  const row = await db
+    .prepare('SELECT hits FROM rate_hits WHERE user_id = ?1 AND bucket = ?2 AND slot = ?3')
+    .bind(userId, bucket, slot)
+    .first<{ hits: number }>();
+  return row?.hits ?? 0;
+}
+
 export async function hitLimit(
   db: D1Db,
   userId: string,
@@ -406,4 +477,69 @@ export async function hitLimit(
       .catch(() => {});
   }
   return hits > max;
+}
+
+
+// ---------- sessions: epoch and revocation ----------
+// A session cookie carries the account's epoch. Bumping the epoch (password change, password reset)
+// invalidates every cookie issued before it. Logout records the exact signature in revoked_sessions,
+// so a copied cookie cannot be replayed after the browser has forgotten it.
+
+let epochColumnReady = false;
+
+/** Adds the session_epoch column to databases created before it existed. Runs once per isolate. */
+export async function ensureSessionEpoch(db: D1Db): Promise<void> {
+  if (epochColumnReady) return;
+  try {
+    await db.exec('ALTER TABLE accounts ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0');
+  } catch {
+    // The column is already there, which is the normal case after the first run.
+  }
+  epochColumnReady = true;
+}
+
+export async function getSessionEpoch(db: D1Db, uid: string): Promise<number> {
+  try {
+    const row = (await db.prepare('SELECT session_epoch FROM accounts WHERE uid = ?1').bind(uid).first()) as { session_epoch?: number } | null;
+    return Number(row?.session_epoch || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export async function bumpSessionEpoch(db: D1Db, uid: string): Promise<void> {
+  await db.prepare('UPDATE accounts SET session_epoch = session_epoch + 1 WHERE uid = ?1').bind(uid).run();
+}
+
+/** Bumps every account row with this email. Returns how many rows changed. */
+export async function bumpSessionEpochByEmail(db: D1Db, email: string): Promise<number> {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return 0;
+  const res = (await db
+    .prepare('UPDATE accounts SET session_epoch = session_epoch + 1 WHERE lower(email) = ?1')
+    .bind(clean)
+    .run()) as { meta?: { changes?: number } } | undefined;
+  return Number(res?.meta?.changes || 0);
+}
+
+export async function revokeSessionSig(db: D1Db, sig: string, exp: number): Promise<void> {
+  if (!sig) return;
+  await db.prepare('INSERT INTO revoked_sessions (sig, exp) VALUES (?1, ?2) ON CONFLICT(sig) DO NOTHING').bind(sig, exp).run();
+  // Opportunistic cleanup so the table does not grow forever.
+  try {
+    await db.prepare('DELETE FROM revoked_sessions WHERE exp < ?1').bind(Math.floor(Date.now() / 1000) - 60).run();
+  } catch {
+    // Cleanup is best effort.
+  }
+}
+
+export async function isSessionRevoked(db: D1Db, sig: string): Promise<boolean> {
+  if (!sig) return false;
+  try {
+    const row = (await db.prepare('SELECT exp FROM revoked_sessions WHERE sig = ?1').bind(sig).first()) as { exp?: number } | null;
+    if (!row) return false;
+    return Number(row.exp || 0) > Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
 }

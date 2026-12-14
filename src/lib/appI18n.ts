@@ -247,7 +247,7 @@ export const AR: Record<string, string> = {
   "Reset to Base (Sora Base)": "إعادة إلى الأساس (قاعدة سورا)",
   "e.g. Act as an Ethical Hacker & Network Security Auditor...": "مثال: تصرّف كهاكر أخلاقي ومدقّق أمن شبكات...",
   "Choose username...": "اختر اسم مستخدم...",
-  "Project: ultra-matter-blvvl": "المشروع: ultra-matter-blvvl",
+  "Project: your-firebase-project": "المشروع: your-firebase-project",
   "CONNECTED": "متصل",
   "LOCAL ONLY": "محلي فقط",
   "Dark Console": "الواجهة الداكنة",

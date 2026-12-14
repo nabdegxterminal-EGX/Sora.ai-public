@@ -1,113 +1,165 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The sign-in screen, matched to the web sign-in page: black ground, the delivered white Sora
+     mark, the mono uppercase suite line, one white pill button, the site's Google button with
+     Google's own 24dp G, and a tight vertical rhythm. Dark in both system themes on purpose. -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg"
+    android:background="@color/login_bg"
     android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:gravity="center_horizontal"
-        android:paddingLeft="28dp"
-        android:paddingRight="28dp"
-        android:paddingTop="64dp"
-        android:paddingBottom="32dp">
+        android:paddingLeft="24dp"
+        android:paddingRight="24dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="20dp">
+
+        <!-- Language switch: a visible pill in the top corner, not a line of small text at the bottom. -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="end"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/lang"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:background="@drawable/login_pill"
+                android:gravity="center"
+                android:minWidth="64dp"
+                android:paddingLeft="16dp"
+                android:paddingRight="16dp"
+                android:text="@string/language"
+                android:textColor="@color/login_fg"
+                android:textSize="13sp" />
+        </LinearLayout>
 
         <ImageView
-            android:layout_width="88dp"
-            android:layout_height="88dp"
-            android:src="@drawable/sora_icon"
-            android:contentDescription="@string/app_name" />
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="8dp"
+            android:contentDescription="@string/app_name"
+            android:src="@drawable/sora_mark" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="10dp"
             android:text="@string/app_name"
-            android:textColor="@color/fg"
+            android:textColor="@color/login_fg"
             android:textSize="30sp"
             android:textStyle="bold" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
             android:layout_marginTop="6dp"
+            android:letterSpacing="0.16"
             android:text="@string/login_tagline"
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textColor="@color/login_muted"
+            android:textSize="10sp"
+            android:textStyle="bold" />
 
-        <TextView
+        <!-- The website's Google button: pill, black, Google's 24dp G, 12dp gap, 52dp tall. -->
+        <LinearLayout
             android:id="@+id/google"
-            android:visibility="gone"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="36dp"
-            android:background="@drawable/btn_outline"
+            android:layout_marginTop="22dp"
+            android:background="@drawable/login_btn_google"
+            android:clickable="true"
+            android:focusable="true"
             android:gravity="center"
-            android:text="@string/continue_with_google"
-            android:textColor="@color/fg"
-            android:textSize="15sp" />
+            android:orientation="horizontal"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp">
+
+            <ImageView
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginRight="12dp"
+                android:contentDescription="@null"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_google_g" />
+
+            <TextView
+                android:id="@+id/google_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/continue_with_google"
+                android:textColor="#FFFAFAFA"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/orLabel"
-            android:visibility="gone"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="12dp"
+            android:letterSpacing="0.12"
             android:text="@string/or_label"
-            android:textColor="@color/muted"
-            android:textSize="11sp" />
+            android:textColor="@color/login_muted"
+            android:textSize="10sp" />
 
         <EditText
             android:id="@+id/email"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="18dp"
-            android:background="@drawable/input_bg"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/login_input"
             android:hint="@string/email"
+            android:importantForAutofill="no"
             android:inputType="textEmailAddress"
-            android:paddingLeft="18dp"
-            android:paddingRight="18dp"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp"
             android:singleLine="true"
-            android:textColor="@color/fg"
-            android:textColorHint="@color/muted"
-            android:textSize="15sp"
-            android:importantForAutofill="no" />
+            android:textColor="@color/login_fg"
+            android:textColorHint="@color/login_muted"
+            android:textSize="15sp" />
 
         <EditText
             android:id="@+id/password"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="12dp"
-            android:background="@drawable/input_bg"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/login_input"
             android:hint="@string/password"
+            android:importantForAutofill="no"
             android:inputType="textPassword"
-            android:paddingLeft="18dp"
-            android:paddingRight="18dp"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp"
             android:singleLine="true"
-            android:textColor="@color/fg"
-            android:textColorHint="@color/muted"
-            android:textSize="15sp"
-            android:importantForAutofill="no" />
+            android:textColor="@color/login_fg"
+            android:textColorHint="@color/login_muted"
+            android:textSize="15sp" />
 
         <TextView
             android:id="@+id/forgot"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:layout_gravity="end"
-            android:layout_marginTop="10dp"
-            android:padding="6dp"
+            android:gravity="center_vertical"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
             android:text="@string/forgot_password"
-            android:textColor="@color/muted"
+            android:textColor="@color/login_muted"
             android:textSize="12sp" />
 
         <TextView
             android:id="@+id/error"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="4dp"
             android:textColor="@color/danger"
             android:textSize="12sp"
             android:visibility="gone" />
@@ -116,40 +168,31 @@
             android:id="@+id/submit"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="22dp"
-            android:background="@drawable/btn_primary"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/login_btn_primary"
             android:gravity="center"
             android:text="@string/sign_in"
-            android:textColor="@color/bg"
-            android:textSize="16sp"
+            android:textColor="#FF0A0A0A"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
         <ProgressBar
             android:id="@+id/progress"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
-            android:layout_marginTop="16dp"
-            android:indeterminateTint="@color/fg"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="10dp"
+            android:indeterminateTint="@color/login_fg"
             android:visibility="gone" />
 
         <TextView
             android:id="@+id/switch_mode"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="22dp"
-            android:padding="8dp"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:gravity="center"
             android:text="@string/switch_to_signup"
-            android:textColor="@color/muted"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/lang"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:padding="8dp"
-            android:text="@string/language"
-            android:textColor="@color/muted"
+            android:textColor="@color/login_muted"
             android:textSize="13sp" />
     </LinearLayout>
 </ScrollView>

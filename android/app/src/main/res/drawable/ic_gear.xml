@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Thin outline gear: one ring plus eight short teeth, drawn as strokes so the weight matches
+         the reference's gear instead of the heavy filled one it replaced. -->
+    <path
+        android:pathData="M12,5.1a6.9,6.9 0 1,0 0.01,0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M12,4.4L12,2.1 M12,19.6L12,21.9 M4.4,12L2.1,12 M19.6,12L21.9,12 M6.63,6.63L5.0,5.0 M17.37,17.37L19.0,19.0 M17.37,6.63L19.0,5.0 M6.63,17.37L5.0,19.0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round" />
+</vector>

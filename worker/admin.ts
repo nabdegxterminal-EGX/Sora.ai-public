@@ -1,6 +1,7 @@
 // Owner-only admin page for Sora: who signed up, what they used today, suspend/restore.
 // Bilingual (English / Arabic) and styled like the sign-in page.
 import type { D1Db } from './db.ts';
+import { grantOwner, revokeOwner, isOwnerAccount, ownerUids } from './owner.ts';
 import { ensureSchema, getAccount, findAccountByEmail, listAccountsForAdmin, setAccountSuspended, setAccountAdmin } from './db.ts';
 import { langOf, t } from './auth.ts';
 import type { Lang, Session } from './auth.ts';
@@ -40,6 +41,9 @@ const A: Record<Lang, Record<string, string>> = {
     roleHint: 'Type the account email, then choose the role. Admin is the highest role you can give from here: the owner account cannot be changed.',
     apply: 'Apply',
     ownerOnly: 'That is the owner account. Only the owner decides who owns this deployment.',
+    readOnly: 'You are an admin, so this panel is read-only for you: every account, its usage and its role. Only the owner can promote, demote or suspend an account.',
+    roleUser: 'User',
+    makeOwner: 'Make owner (same as me)',
     notFound: 'No account with that email.',
     roleSaved: 'Role saved.',
     self: 'You cannot change your own role. Only the owner can.',
@@ -72,6 +76,9 @@ const A: Record<Lang, Record<string, string>> = {
     roleHint: 'اكتب إيميل الحساب وبعدها اختار الدور. الأدمن أعلى دور تقدر تديه من هنا: حساب المالك مينفعش يتغير.',
     apply: 'نفّذ',
     ownerOnly: 'ده حساب المالك. المالك بس هو اللي يحدد مين يملك المنصة.',
+    readOnly: 'انت أدمن، فاللوحة دي للعرض عندك: كل الحسابات واستخدامها ودورها. المالك بس هو اللي يضيف أو يشيل أو يوقف حساب.',
+    roleUser: 'مستخدم',
+    makeOwner: 'خليه owner (زيي بالظبط)',
     notFound: 'مفيش حساب بالإيميل ده.',
     roleSaved: 'الدور اتسجل.',
     self: 'مينفعش تغير دورك بنفسك. المالك بس هو اللي يقدر.',
@@ -158,7 +165,8 @@ function shell(lang: Lang, body: string): Response {
  * owner, and every action below refuses to touch the owner's account.
  */
 async function canManage(_db: D1Db, session: Session): Promise<boolean> {
-  return session.admin === true;
+  // The owner is staff by account id, whether or not an older cookie still says admin.
+  return session.admin === true || session.owner === true;
 }
 
 /** The accounts the deployment names as owners, so their role can never be changed from the panel. */
@@ -192,12 +200,13 @@ export async function handleAdminPage(req: Request, env: AdminEnv, session: Sess
     return new Response(null, { status: 302, headers: { Location: '/', 'Cache-Control': 'no-store' } });
   }
   const users = await listAccountsForAdmin(env.DB);
+  const ownerSet = new Set(await ownerUids(env.DB, env as any));
   const saved = new URL(req.url).searchParams.get('saved') === '1';
   const rows = users.length
     ? users
         .map(
           (u) => `<div class="row">
-      <div class="mail">${esc(u.email)}${u.is_admin ? ` <span class="tag owner">${esc(tr(lang, 'admin'))}</span>` : ''}</div>
+      <div class="mail">${esc(u.email)}${ownerSet.has(u.uid) ? ` <span class="tag owner">${esc(tr(lang, 'owner'))}</span>` : u.is_admin ? ` <span class="tag owner">${esc(tr(lang, 'admin'))}</span>` : ''}</div>
       <div class="num h-opt">${esc(fmtDate(u.created_at))}<br/><span style="color:#727272;font-size:11px">${esc(tr(lang, 'seen'))} ${esc(fmtDate(u.last_seen))}</span></div>
       <div class="num">${u.chat}</div>
       <div class="num h-opt">${u.image}</div>
@@ -205,6 +214,10 @@ export async function handleAdminPage(req: Request, env: AdminEnv, session: Sess
       <div>
         ${isOwnerRow(env, u.uid, u.email)
           ? `<span class="tag owner">${esc(tr(lang, 'owner'))}</span>`
+          : !session.owner
+          ? `<span class="tag ${ownerSet.has(u.uid) ? 'owner' : 'ok'}">${esc(tr(lang, ownerSet.has(u.uid) ? 'owner' : u.is_admin ? 'admin' : 'roleUser'))}</span>`
+          : !session.owner
+          ? `<span class="tag ${u.is_admin ? 'owner' : 'ok'}">${esc(tr(lang, u.is_admin ? 'admin' : 'roleUser'))}</span>`
           : `<form method="post" action="/admin/suspend">
           <input type="hidden" name="uid" value="${esc(u.uid)}"/>
           <input type="hidden" name="suspended" value="${u.suspended ? '0' : '1'}"/>
@@ -228,19 +241,20 @@ export async function handleAdminPage(req: Request, env: AdminEnv, session: Sess
   ${new URL(req.url).searchParams.get('owner') === '1' ? `<div class="flash">${esc(tr(lang, 'ownerOnly'))}</div>` : ''}
   ${new URL(req.url).searchParams.get('nouser') === '1' ? `<div class="flash">${esc(tr(lang, 'notFound'))}</div>` : ''}
   ${new URL(req.url).searchParams.get('self') === '1' ? `<div class="flash">${esc(tr(lang, 'self'))}</div>` : ''}
-  <div class="card" style="margin-bottom:14px">
+  ${session.owner ? `<div class="card" style="margin-bottom:14px">
     <form method="post" action="/admin/role" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:14px">
       <div style="flex:1 1 240px;font-size:13px">${esc(tr(lang, 'roleByEmail'))}</div>
       <input class="act" type="email" name="email" required placeholder="name@example.com"
              style="flex:1 1 220px;padding:8px 10px;border-radius:8px;border:1px solid #2a2a2a;background:#0f0f0f;color:#ebebeb;font-size:13px"/>
       <select name="role" style="padding:8px 10px;border-radius:8px;border:1px solid #2a2a2a;background:#0f0f0f;color:#ebebeb;font-size:13px">
+        <option value="owner">${esc(tr(lang, 'makeOwner'))}</option>
         <option value="admin">${esc(tr(lang, 'promote'))}</option>
         <option value="user">${esc(tr(lang, 'demote'))}</option>
       </select>
       <button class="act" type="submit">${esc(tr(lang, 'apply'))}</button>
       <div style="flex:1 1 100%;font-size:11px;color:#8a8a8a">${esc(tr(lang, 'roleHint'))}</div>
     </form>
-  </div>
+  </div>` : `<div class="card" style="margin-bottom:14px;padding:14px;font-size:13px">${esc(tr(lang, 'readOnly'))}</div>`}
   <div class="card">
     <div class="row">
       <div>${esc(tr(lang, 'email'))}</div>
@@ -275,14 +289,22 @@ export async function handleAdminAction(req: Request, env: AdminEnv, session: Se
   // account is refused, so nothing here can create a second owner or touch the first.
   const role = String(form?.get('role') ?? '');
   if (role) {
+    // Only an owner hands out a role. An admin can read this panel, not grow the staff list.
+    if (!session.owner) return back('ownerOnly');
     const byUid = String(form?.get('uid') ?? '');
     const byEmail = String(form?.get('email') ?? '').trim().toLowerCase();
     const target = byUid ? await getAccount(env.DB, byUid) : await findAccountByEmail(env.DB, byEmail);
     if (!target) return back('nouser');
-    if (isOwnerRow(env, target.uid, target.email)) return back('owner');
-    // An admin cannot change their own role, so nobody hands themselves more than they were given.
-    if (!session.owner && target.uid === session.uid) return back('self');
-    if (role !== 'admin' && role !== 'user') return back('badrole');
+    if (role !== 'owner' && role !== 'admin' && role !== 'user') return back('badrole');
+    // The permanent owner account is never demoted: the deployment cannot be locked out of its panel.
+    if (isOwnerRow(env, target.uid, target.email) && role !== 'owner') return back('owner');
+    if (role === 'owner') {
+      await grantOwner(env.DB, target.uid, session.uid);
+      await setAccountAdmin(env.DB, target.uid, true);
+      return back('saved');
+    }
+    // Taking owner away is refused for the permanent owner, and does nothing for everyone else.
+    await revokeOwner(env.DB, target.uid);
     await setAccountAdmin(env.DB, target.uid, role === 'admin');
     return back('saved');
   }
@@ -290,6 +312,8 @@ export async function handleAdminAction(req: Request, env: AdminEnv, session: Se
   const uid = String(form?.get('uid') ?? '');
   const suspend = String(form?.get('suspended') ?? '1') === '1';
   if (uid) {
+    // Suspending an account is not part of the read-only panel an admin gets.
+    if (!session.owner) return back('ownerOnly');
     const target = await getAccount(env.DB, uid);
     // The owner account cannot be suspended or restored from here.
     if (target && isOwnerRow(env, target.uid, target.email)) return back('owner');
@@ -324,6 +348,7 @@ export async function handleAdminApi(req: Request, env: AdminEnv, session: Sessi
 
   if (pathname === '/api/admin/accounts' && req.method === 'GET') {
     const users = await listAccountsForAdmin(env.DB);
+  const ownerSet = new Set(await ownerUids(env.DB, env as any));
     return jsonOut({
       ok: true,
       items: users.map((u) => ({

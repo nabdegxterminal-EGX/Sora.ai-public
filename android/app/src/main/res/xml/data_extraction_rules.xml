@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and newer: the session token and chat text never leave the device. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="sora.xml" />
+        <exclude domain="file" path="shared/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="sora.xml" />
+        <exclude domain="file" path="shared/" />
+    </device-transfer>
+</data-extraction-rules>

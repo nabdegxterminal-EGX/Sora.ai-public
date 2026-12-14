@@ -5,7 +5,7 @@
 // handed to the existing worker unchanged.
 
 import worker from './index.ts';
-import { readSession } from './auth.ts';
+import { readSession, sessionUsable } from './auth.ts';
 import { handleAgentDeviceApi, handleAgentUi } from './agent/routes.ts';
 
 function sessionSecret(env: any): string {
@@ -37,6 +37,7 @@ export default {
       if (secret) {
         try {
           session = await readSession(req, secret);
+          if (session && !(await sessionUsable(env.DB, session))) session = null;
         } catch {
           session = null;
         }

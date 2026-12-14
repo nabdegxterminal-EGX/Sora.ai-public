@@ -33,11 +33,17 @@ export interface ChatMessage {
   video?: { url: string; thumbnail?: string };
   attachments?: ChatAttachment[];
   sources?: Array<{ n: number; title: string; url: string }>;
+  /** The person pressed stop, so this reply is deliberately unfinished. */
+  stopped?: boolean;
+  /** A failed reply, already turned into words for the person rather than a raw provider error. */
+  error?: { title: string; body: string; retry: boolean };
 }
 
 interface ConversationViewProps {
   messages: ChatMessage[];
   isLoading: boolean;
+  /** Text is arriving right now, so the reply is not finished and has no actions yet. */
+  isStreaming?: boolean;
   isDark: boolean;
   currentModel?: string;
   onRunCode?: (code: string, language: string) => void;
@@ -77,6 +83,7 @@ const copyText = async (text: string): Promise<boolean> => {
 export const ConversationView: React.FC<ConversationViewProps> = ({
   messages,
   isLoading,
+  isStreaming = false,
   isDark,
   currentModel,
   onRunCode,
@@ -134,10 +141,34 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
     setTimeout(() => setCopiedIndex(null), 2000);
   };
 
-  const handleCopyWhole = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
+  const handleCopyWhole = async (text: string, id: string) => {
+    const ok = await copyText(text);
+    if (!ok) {
+      setShareNote(langIsAr() ? 'مش قادر أنسخ هنا. علّم على النص وانسخه بإيدك.' : 'Copying is blocked here. Select the text and copy it.');
+      window.setTimeout(() => setShareNote(null), 3000);
+      return;
+    }
     setCopiedIndex(id);
-    setTimeout(() => setCopiedIndex(null), 2000);
+    window.setTimeout(() => setCopiedIndex((cur) => (cur === id ? null : cur)), 2000);
+  };
+
+  /** Share a whole reply through the phone's share sheet, or copy it when there is none. */
+  const handleShareMessage = async (msg: ChatMessage) => {
+    const nav = navigator as Navigator & { share?: (data: { text: string; title?: string }) => Promise<void> };
+    if (nav.share) {
+      try {
+        await nav.share({ text: msg.content, title: 'Sora' });
+        return;
+      } catch {
+        // The share sheet was dismissed: nothing to report.
+        return;
+      }
+    }
+    const ok = await copyText(msg.content);
+    if (ok) {
+      setShareNote(langIsAr() ? 'المشاركة مش متاحة هنا، فاتنسخ الرد.' : 'Sharing is not available here, so the reply was copied.');
+      window.setTimeout(() => setShareNote(null), 2500);
+    }
   };
 
   const handleDownload = (code: string, language: string, title?: string) => {
@@ -340,17 +371,34 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
       {messages.map((msg) => (
         <div
           key={msg.id}
-          className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+          className={`flex msg-in ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
         >
           <div className={`flex-1 min-w-0 ${msg.role === 'user' ? 'max-w-[80%] flex flex-col items-end' : 'max-w-[90%]'}`}>
             <div
-              className={`text-sm leading-relaxed select-text break-words [overflow-wrap:anywhere] ${
+              className={`text-[15px] leading-[1.65] select-text break-words [overflow-wrap:anywhere] ${
                 msg.role === 'user'
                   ? `rounded-[18px] px-4 py-3 ${isDark ? 'bg-[#1f1f1f] text-slate-100' : 'bg-[#ececec] text-slate-900'}`
                   : `${isDark ? 'text-slate-200' : 'text-slate-800'}`
               }`}
             >
-              {renderMessageContent(msg)}
+              {msg.error ? (
+                <div className={'rounded-2xl border p-4 ' + (isDark ? 'border-amber-500/30 bg-amber-500/5' : 'border-amber-300 bg-amber-50')}>
+                  <div className={'text-[14px] font-semibold ' + (isDark ? 'text-amber-200' : 'text-amber-900')}>{msg.error.title}</div>
+                  <p className={'mt-1 text-[13px] leading-relaxed ' + (isDark ? 'text-amber-100/80' : 'text-amber-900/80')}>{msg.error.body}</p>
+                  {msg.error.retry && onRegenerate && (
+                    <button
+                      type="button"
+                      onClick={() => onRegenerate(msg.id)}
+                      className={'mt-3 inline-flex items-center gap-1.5 h-10 px-3 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ' + (isDark ? 'bg-white/10 hover:bg-white/15 text-white' : 'bg-amber-900/10 hover:bg-amber-900/15 text-amber-900')}
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      {langIsAr() ? 'جرّب تاني' : 'Try again'}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                renderMessageContent(msg)
+              )}
               {msg.attachments && msg.attachments.length > 0 && (
                 <AttachmentList attachments={msg.attachments} isDark={isDark} />
               )}
@@ -436,37 +484,55 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
               </div>
             )}
 
-            {msg.role === 'assistant' && (
-              <div className="mt-1.5 flex items-center px-1">
+            {msg.stopped && (
+              <div className={'mt-1 px-1 text-[11px] ' + (isDark ? 'text-neutral-500' : 'text-slate-400')}>
+                {langIsAr() ? 'تم الإيقاف' : 'Stopped'}
+              </div>
+            )}
+
+            {msg.role === 'assistant' && !msg.error && !isLoading && !isStreaming && (
+              // Reply actions: each one is a 40px target, so a thumb can hit it on a phone.
+              <div className="mt-1 flex items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => handleCopyWhole(msg.content, `whole-${msg.id}`)}
-                  className="flex-1 inline-flex items-center justify-center py-1 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-                  title="Copy reply"
-                  aria-label="Copy reply"
+                  className="inline-flex items-center gap-1.5 h-10 px-2.5 rounded-lg text-[12px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                  title={langIsAr() ? 'انسخ الرد' : 'Copy reply'}
+                  aria-label={langIsAr() ? 'انسخ الرد' : 'Copy reply'}
                 >
-                  {copiedIndex === `whole-${msg.id}` ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedIndex === `whole-${msg.id}` ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedIndex === `whole-${msg.id}` ? (langIsAr() ? 'اتنسخ' : 'Copied') : (langIsAr() ? 'انسخ' : 'Copy')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleShareMessage(msg)}
+                  className="inline-flex items-center gap-1.5 h-10 px-2.5 rounded-lg text-[12px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                  title={langIsAr() ? 'شارك الرد' : 'Share reply'}
+                  aria-label={langIsAr() ? 'شارك الرد' : 'Share reply'}
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>{langIsAr() ? 'شارك' : 'Share'}</span>
                 </button>
                 {onRegenerate && (
                   <button
                     type="button"
                     onClick={() => onRegenerate(msg.id)}
                     disabled={isLoading}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 disabled:opacity-40 transition-colors cursor-pointer"
-                    title="Regenerate reply"
-                    aria-label="Regenerate reply"
+                    className="inline-flex items-center justify-center w-10 h-10 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 disabled:opacity-40 transition-colors cursor-pointer"
+                    title={langIsAr() ? 'رد تاني' : 'Regenerate reply'}
+                    aria-label={langIsAr() ? 'رد تاني' : 'Regenerate reply'}
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
+                    <RotateCcw className="w-4 h-4" />
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => toggleSpeak(msg)}
-                  className="flex-1 inline-flex items-center justify-center py-1 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-                  title={speakingId === msg.id ? 'Stop' : 'Listen'}
-                  aria-label={speakingId === msg.id ? 'Stop' : 'Listen'}
+                  className="inline-flex items-center justify-center w-10 h-10 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                  title={speakingId === msg.id ? (langIsAr() ? 'وقف' : 'Stop') : (langIsAr() ? 'اسمع' : 'Listen')}
+                  aria-label={speakingId === msg.id ? (langIsAr() ? 'وقف' : 'Stop') : (langIsAr() ? 'اسمع' : 'Listen')}
                 >
-                  {speakingId === msg.id ? <Square className="w-3.5 h-3.5 text-red-500" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  {speakingId === msg.id ? <Square className="w-4 h-4 text-red-500" /> : <Volume2 className="w-4 h-4" />}
                 </button>
               </div>
             )}
@@ -476,7 +542,7 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
       ))}
 
       {/* Follow-up suggestions: muted lines with a small arrow at the trailing edge */}
-      {!isLoading && onSuggestion && messages.some((m) => m.role === 'assistant') && (
+      {!isLoading && !isStreaming && onSuggestion && messages.some((m) => m.role === 'assistant') && (
         <div className="space-y-2 pt-1">
           {[
             { label: 'اشرح أكتر', prompt: 'اشرح أكتر' },
@@ -486,7 +552,7 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
               key={sug.label}
               type="button"
               onClick={() => onSuggestion(sug.prompt)}
-              className="w-full flex items-center justify-between gap-2 text-[13px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+              className="w-full min-h-11 flex items-center justify-between gap-2 text-[13px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
             >
               <span className="text-start">{sug.label}</span>
               <CornerDownLeft className="w-3.5 h-3.5 shrink-0 opacity-70" />
@@ -497,6 +563,13 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
 
       {shareNote && (
         <div className="px-2 text-[11px] text-amber-500 dark:text-amber-400">{shareNote}</div>
+      )}
+
+      {isStreaming && (
+        <div className={'flex items-center gap-1.5 px-1 ' + (isDark ? 'text-neutral-500' : 'text-slate-400')} aria-live="polite">
+          <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
+          <span className="text-[11px]">{langIsAr() ? 'سورا بتكتب…' : 'Sora is writing…'}</span>
+        </div>
       )}
 
       {isLoading && (

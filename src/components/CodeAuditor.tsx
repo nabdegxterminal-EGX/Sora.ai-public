@@ -36,7 +36,7 @@ async function getUserProfile(req, res) {
     code: `// Vulnerable Authentication Service
 import crypto from 'crypto';
 
-const JWT_SECRET = "sk_live_51Ny8ZABC1234567890abcdefghijklmnopqrstuvwxyz";
+const JWT_SECRET = "hardcoded-demo-secret-do-not-ship";
 const AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE";
 
 function hashUserPassword(password) {

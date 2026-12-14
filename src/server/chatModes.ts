@@ -63,7 +63,9 @@ const DEEP_WORDS = ['اشرح', 'حلل', 'قارن', 'صمم', 'خطط', 'لم�
 export function resolveModelMode(
   mode: ModelMode | null,
   ready: { groq: boolean; gemini: boolean; agent: boolean; pollinations: boolean },
-  text: string
+  text: string,
+  /** Whether the thinking engine has answered recently. Auto will not pick an engine that is not. */
+  geminiTrusted = true
 ): ModeResolution | null {
   if (!mode) return null;
   if (mode === 'heavy') {
@@ -75,7 +77,9 @@ export function resolveModelMode(
   if (mode === 'fast') return { provider: ready.groq ? 'groq' : ready.gemini ? 'gemini' : 'pollinations' };
   // auto: a long, code-shaped or analytical ask goes to the thinking engine; everything else stays fast.
   const deep = text.length > 280 || text.includes('```') || DEEP_WORDS.some(w => text.toLowerCase().includes(w));
-  if (deep && ready.gemini) return { provider: 'gemini' };
+  // Auto only picks the thinking engine when it has answered recently: choosing a dead one costs
+  // the user the wait and then a weaker answer from whatever answers second.
+  if (deep && ready.gemini && geminiTrusted) return { provider: 'gemini' };
   if (ready.groq) return { provider: 'groq' };
   return { provider: ready.gemini ? 'gemini' : 'pollinations' };
 }

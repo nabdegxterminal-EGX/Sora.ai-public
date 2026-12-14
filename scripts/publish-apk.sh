@@ -20,7 +20,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_APK="$ROOT/public/sora-android.apk"
 OUT_JSON="$ROOT/public/sora-apk.json"
 
-AAPT="$(ls "${ANDROID_HOME:-/home/sandbox/android-sdk}"/build-tools/*/aapt2 2>/dev/null | tail -1 || true)"
+AAPT="$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/aapt2 2>/dev/null | tail -1 || true)"
 if [ -z "$AAPT" ]; then
   echo "aapt2 not found: set ANDROID_HOME to the Android SDK" >&2
   exit 3

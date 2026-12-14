@@ -18,6 +18,16 @@ The popup shows "متوصل" when the pairing worked. Keep Chrome open while a t
 Chrome on Android cannot install extensions. On a phone, use a Chromium browser that supports them
 (Kiwi, Firefox) or use the GitHub runner instead.
 
+## Site access
+
+The extension asks for **no site access** when you install it. The first time a task needs a site,
+it stops, and the toolbar icon shows `!`. Open the icon, read which site it needs, and press
+"اسمح للموقع". That grants that one site only. Every site you have granted is listed in the popup,
+each with a "شيل" button that takes it back.
+
+Chrome only shows its permission prompt from a click, so a task can never grant itself a site.
+If you want a task to run on another site, it will stop again and ask for that site.
+
 ## What it does and does not touch
 
 - It opens its own tab for each task and only acts in that tab. It does not touch your other tabs.
@@ -34,6 +44,7 @@ Chrome on Android cannot install extensions. On a phone, use a Chromium browser 
 | --- | --- |
 | `manifest.json` | MV3 manifest. `key` pins the extension ID so the Sora page can wake it. |
 | `background.js` | Polls the Worker, runs one action at a time, reports the observation. |
+| `access.js` | Site permission gate: refuses any page the person has not granted, and remembers which site a task is waiting for. |
 | `popup.html` / `popup.js` | Pair, unpair, see status. |
 
 ## Notes

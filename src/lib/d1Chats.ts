@@ -6,6 +6,40 @@ import { loadMessagesFromIDB, syncMessagesToIDB } from '../utils/indexedDb';
 // every call, so this works for any signed-in account without extra tokens.
 const lastSaved = new Map<string, string>();
 
+// Conversations this browser deleted. The server keeps its own record of these, but the local
+// copies (localStorage, IndexedDB, the Firestore mirror) are what used to bring a deleted chat
+// back on the next load, so every read path filters against this list as well.
+const DELETED_KEY = 'nova_deleted_chats';
+const DELETED_MAX = 500;
+
+export function deletedChatIds(): string[] {
+  try {
+    const raw = localStorage.getItem(DELETED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function isDeletedChat(sessionId: string): boolean {
+  if (!sessionId) return false;
+  return deletedChatIds().includes(sessionId);
+}
+
+export function rememberDeletedChat(sessionId: string): void {
+  if (!sessionId) return;
+  try {
+    const list = deletedChatIds().filter((id) => id !== sessionId);
+    list.unshift(sessionId);
+    localStorage.setItem(DELETED_KEY, JSON.stringify(list.slice(0, DELETED_MAX)));
+  } catch {
+    // storage may be unavailable; the server tombstone still holds
+  }
+  lastSaved.delete(sessionId);
+  rememberDeletedChat(sessionId);
+}
+
 function localSessions(): ChatSession[] {
   try {
     const raw = localStorage.getItem('nova_sessions');
@@ -47,7 +81,7 @@ export async function loadChatsFromD1(): Promise<ChatSession[]> {
     if (!res.ok) return [];
     const data = await res.json();
     const list = data && Array.isArray(data.chats) ? data.chats : [];
-    return list.map((c: any) => ({
+    return list.filter((c: any) => !isDeletedChat(String(c.id))).map((c: any) => ({
       id: String(c.id),
       title: String(c.title || 'Chat'),
       timestamp: c.updated_at ? new Date(Number(c.updated_at) * 1000).toLocaleDateString() : 'Saved'
@@ -59,6 +93,7 @@ export async function loadChatsFromD1(): Promise<ChatSession[]> {
 
 // One saved chat straight from the cloud, for when this device has no local copy of it.
 export async function loadChatMessagesFromD1(sessionId: string): Promise<ChatMessage[]> {
+  if (isDeletedChat(sessionId)) return [];
   if (!sessionId) return [];
   try {
     const res = await fetch('/api/chats/' + encodeURIComponent(sessionId), { credentials: 'same-origin', cache: 'no-store' });
@@ -77,7 +112,7 @@ export async function loadChatMessagesFromD1(sessionId: string): Promise<ChatMes
 }
 
 export async function hydrateMessagesFromD1(sessions: ChatSession[]): Promise<void> {
-  const list = (sessions || []).slice(0, 30);
+  const list = (sessions || []).filter((s) => !isDeletedChat(s.id)).slice(0, 30);
   for (const s of list) {
     try {
       // The local copy wins: it can carry attachment data the cloud row cannot.
@@ -106,6 +141,8 @@ export async function hydrateMessagesFromD1(sessions: ChatSession[]): Promise<vo
 
 export async function saveMessagesToD1(sessionId: string, messages: ChatMessage[], title?: string): Promise<void> {
   if (!sessionId) return;
+  // Never write a conversation back after it was deleted, on this device or another one.
+  if (isDeletedChat(sessionId)) return;
   try {
     const body = {
       id: sessionId,
@@ -120,7 +157,17 @@ export async function saveMessagesToD1(sessionId: string, messages: ChatMessage[
       headers: { 'Content-Type': 'application/json' },
       body: sig
     });
-    if (res.ok) lastSaved.set(sessionId, sig);
+    if (res.ok) {
+      lastSaved.set(sessionId, sig);
+      try {
+        const body = await res.clone().json();
+        // The server refused it because the account deleted this chat somewhere else: remember that
+        // here too, so this device stops showing it and stops trying.
+        if (body && body.deleted) rememberDeletedChat(sessionId);
+      } catch {
+        // no JSON body: nothing to learn
+      }
+    }
   } catch {
     // offline or quota: the local copy stays the source of truth
   }
@@ -138,13 +185,21 @@ export async function saveChatToD1(session: ChatSession): Promise<void> {
 
 export async function deleteChatFromD1(sessionId: string): Promise<void> {
   if (!sessionId) return;
-  lastSaved.delete(sessionId);
-  try {
-    await fetch('/api/chats/' + encodeURIComponent(sessionId), {
-      method: 'DELETE',
-      credentials: 'same-origin'
-    });
-  } catch {
-    // ignore
+  // A delete that did not happen must not look like one: the caller keeps the conversation and says so.
+  const res = await fetch('/api/chats/' + encodeURIComponent(sessionId), {
+    method: 'DELETE',
+    credentials: 'same-origin'
+  });
+  if (!res.ok) {
+    let message = 'Could not delete that conversation.';
+    try {
+      const body = await res.json();
+      if (body?.error) message = String(body.error);
+    } catch {
+      // No body to read: the status alone is the answer.
+    }
+    throw new Error(message);
   }
+  lastSaved.delete(sessionId);
+  rememberDeletedChat(sessionId);
 }

@@ -82,9 +82,13 @@ export function buildAttachmentContext(attachments: ChatAttachment[]): Attachmen
   }
   const imageNames = attachments.filter(a => a.image).map(a => a.name);
   const skippedImages = attachments.filter(a => a.kind === 'image' && !a.image).map(a => a.name);
+  // A file with no text in it is not silently ignored: the model is told, so it can ask for another
+  // form instead of answering as if nothing was attached.
+  const unreadable = attachments.filter(a => a.kind === 'file' && !a.text).map(a => a.name);
   const notes: string[] = [];
   if (imageNames.length) notes.push(`${imageNames.length} image attachment(s): ${imageNames.join(', ')}`);
   if (skippedImages.length) notes.push(`could not read image(s): ${skippedImages.join(', ')}`);
+  if (unreadable.length) notes.push(`attached but could not be read: ${unreadable.join(', ')} (ask for it as text or a screenshot)`);
   const imageNote = notes.length ? `\n\n[${notes.join('; ')}]` : '';
   return { text, imageNote, images };
 }

@@ -11,7 +11,7 @@ import {
 import { db, handleFirestoreError, OperationType } from './config';
 import { ChatSession } from '../components/SideDrawer';
 import { VaultSnippet } from '../types/codeVault';
-import { loadChatsFromD1, hydrateMessagesFromD1, saveChatToD1, deleteChatFromD1 } from '../lib/d1Chats';
+import { loadChatsFromD1, hydrateMessagesFromD1, saveChatToD1, deletedChatIds, isDeletedChat, rememberDeletedChat } from '../lib/d1Chats';
 
 export async function syncSessionToFirestore(session: ChatSession, uid: string): Promise<void> {
   if (session && session.id) saveChatToD1(session).catch(() => {});
@@ -32,14 +32,24 @@ export async function syncSessionToFirestore(session: ChatSession, uid: string):
 }
 
 export async function deleteSessionFromFirestore(sessionId: string, uid: string): Promise<void> {
-  if (sessionId) deleteChatFromD1(sessionId).catch(() => {});
+  // The server copy is deleted by the caller; this only clears the Firestore mirror. The security
+  // rules forbid deleting a session document, so a refused delete is followed by a marker the rules
+  // do allow: the document stays, says it is deleted, and every load skips it. That is what stopped
+  // a deleted conversation from reappearing on the next sign-in.
   if (!uid || !sessionId) return;
   const path = `users/${uid}/sessions/${sessionId}`;
+  const sessionRef = doc(db, 'users', uid, 'sessions', sessionId);
   try {
-    const sessionRef = doc(db, 'users', uid, 'sessions', sessionId);
     await deleteDoc(sessionRef);
+    return;
+  } catch {
+    // fall through to the marker
+  }
+  try {
+    await setDoc(sessionRef, { deletedAt: new Date().toISOString() }, { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+    throw err;
   }
 }
 
@@ -52,16 +62,24 @@ export async function loadSessionsFromFirestore(uid: string): Promise<ChatSessio
     const q = query(collection(db, 'users', uid, 'sessions'));
     const snapshot = await getDocs(q);
     const sessions: ChatSession[] = [];
+    const gone = new Set(deletedChatIds());
     snapshot.forEach(docSnap => {
       const data = docSnap.data();
+      if (data && data.deletedAt) return; // deleted on this account: the marker stays, the chat does not
+      const id = String(data.id || docSnap.id);
+      if (gone.has(id)) {
+        // Deleted here, still mirrored there: mark it so the next load skips it everywhere.
+        rememberDeletedChat(id);
+        return;
+      }
       sessions.push({
-        id: data.id || docSnap.id,
+        id,
         title: data.title || 'Untitled Session',
         timestamp: data.timestamp || 'Recent'
       });
     });
     const merged = new Map<string, ChatSession>();
-    d1Sessions.forEach((s) => merged.set(s.id, s));
+    d1Sessions.filter((s) => !gone.has(s.id)).forEach((s) => merged.set(s.id, s));
     sessions.forEach((s) => merged.set(s.id, s));
     return Array.from(merged.values());
   } catch (err) {
@@ -112,7 +130,7 @@ export async function loadVaultSnippetsFromFirestore(uid: string): Promise<Vault
     snapshot.forEach(docSnap => {
       const data = docSnap.data();
       snippets.push({
-        id: data.id || docSnap.id,
+        id,
         title: data.title || 'Untitled Snippet',
         language: data.language || 'python',
         code: data.code || '',

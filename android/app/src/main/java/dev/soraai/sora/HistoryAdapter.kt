@@ -38,10 +38,9 @@ class HistoryAdapter(
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val item = items[position]
         holder.title.text = item.title.ifBlank { "Chat" }
-        holder.date.text = if (item.updatedAt > 0) {
-            dateFormat.format(Date(item.updatedAt * 1000L))
-        } else {
-            ""
+        holder.date.text = when {
+            item.updatedAt <= 0 -> ""
+            else -> stamp(holder.itemView.context, item.updatedAt * 1000L)
         }
         holder.itemView.setOnClickListener { onOpen(item) }
         holder.itemView.setOnLongClickListener {
@@ -49,6 +48,21 @@ class HistoryAdapter(
             true
         }
     }
+
+    /** Today 14:32, Yesterday 09:05, then the date: each chat shows when it actually last changed. */
+    private fun stamp(context: android.content.Context, millis: Long): String {
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))
+        val then = java.util.Calendar.getInstance().apply { timeInMillis = millis }
+        val today = java.util.Calendar.getInstance()
+        if (sameDay(then, today)) return context.getString(R.string.today_at, time)
+        val yesterday = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
+        if (sameDay(then, yesterday)) return context.getString(R.string.yesterday_at, time)
+        return dateFormat.format(Date(millis))
+    }
+
+    private fun sameDay(a: java.util.Calendar, b: java.util.Calendar): Boolean =
+        a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) &&
+            a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR)
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
         val title: TextView = view.findViewById(R.id.title)

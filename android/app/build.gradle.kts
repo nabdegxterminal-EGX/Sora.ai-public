@@ -38,8 +38,8 @@ android {
         applicationId = "dev.soraai.sora"
         minSdk = 24
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.7.0"
+        versionCode = 84
+        versionName = "2.9.39"
     }
 
     signingConfigs {
@@ -58,11 +58,14 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-
     kotlinOptions {
         jvmTarget = "17"
     }
@@ -74,4 +77,8 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("com.google.android.gms:play-services-auth:20.7.0")
+    // Reading a PDF on the phone: the file never leaves it, only the page text does.
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

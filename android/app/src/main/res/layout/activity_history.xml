@@ -13,14 +13,15 @@
         android:paddingLeft="8dp"
         android:paddingRight="8dp">
 
-        <TextView
-            android:id="@+id/btnBack"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:gravity="center"
-            android:text="←"
-            android:textColor="@color/fg"
-            android:textSize="20sp" />
+        <ImageView
+                android:id="@+id/btnBack"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="?android:attr/selectableItemBackground"
+                android:contentDescription="@string/back"
+                android:padding="11dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_arrow_back" />
 
         <TextView
             android:layout_width="0dp"

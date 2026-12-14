@@ -29,6 +29,18 @@ function ensureExtras(db: D1Db): Promise<void> {
            )`,
         ),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_shares_chat ON chat_shares(chat_id, user_id)`),
+        db.prepare(
+          `CREATE TABLE IF NOT EXISTS user_videos (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             prompt TEXT,
+             seconds INTEGER NOT NULL DEFAULT 5,
+             url TEXT,
+             status TEXT NOT NULL DEFAULT 'pending',
+             created_at INTEGER NOT NULL
+           )`,
+        ),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_user_videos_user ON user_videos(user_id, created_at DESC)`),
       ])
       .then(() => undefined)
       .catch((err) => {
@@ -37,6 +49,38 @@ function ensureExtras(db: D1Db): Promise<void> {
       });
   }
   return ready;
+}
+
+const MAX_VIDEOS_PER_USER = 60;
+
+// A clip is kept the way an image is: the row appears when the render starts (so the clip still
+// lands in the history if the tab is closed while it renders) and gets its link when it finishes.
+export async function videoPending(db: D1Db, uid: string, id: string, prompt: string, seconds: number): Promise<void> {
+  await ensureExtras(db);
+  await db
+    .prepare(
+      "INSERT OR REPLACE INTO user_videos (id, user_id, prompt, seconds, url, status, created_at) VALUES (?1, ?2, ?3, ?4, NULL, 'pending', ?5)",
+    )
+    .bind(id, uid, String(prompt || '').slice(0, 1000), Math.max(1, Math.min(12, seconds | 0)), Math.floor(Date.now() / 1000))
+    .run();
+  // Keep only the newest finished clips per account.
+  await db
+    .prepare(
+      `DELETE FROM user_videos WHERE user_id = ?1 AND url IS NOT NULL AND id NOT IN
+         (SELECT id FROM user_videos WHERE user_id = ?1 AND url IS NOT NULL ORDER BY created_at DESC LIMIT ?2)`,
+    )
+    .bind(uid, MAX_VIDEOS_PER_USER)
+    .run();
+}
+
+export async function videoFinish(db: D1Db, uid: string, id: string, url: string): Promise<void> {
+  await ensureExtras(db);
+  await db.prepare("UPDATE user_videos SET url = ?1, status = 'done' WHERE id = ?2 AND user_id = ?3").bind(url, id, uid).run();
+}
+
+export async function videoFail(db: D1Db, uid: string, id: string): Promise<void> {
+  await ensureExtras(db);
+  await db.prepare("UPDATE user_videos SET status = 'failed' WHERE id = ?1 AND user_id = ?2").bind(id, uid).run();
 }
 
 function json(body: unknown, status = 200): Response {
@@ -66,7 +110,8 @@ export async function handleExtrasApi(req: Request, db: D1Db, session: { uid: st
   const { pathname } = url;
   const shareMatch = pathname.match(/^\/api\/chats\/([^/]+)\/share$/);
   const isImages = pathname === '/api/images' || pathname.startsWith('/api/images/');
-  if (!shareMatch && !isImages) return null;
+  const isVideos = pathname === '/api/videos' || pathname.startsWith('/api/videos/');
+  if (!shareMatch && !isImages && !isVideos) return null;
   await ensureExtras(db);
   const uid = session.uid;
 
@@ -142,6 +187,52 @@ export async function handleExtrasApi(req: Request, db: D1Db, session: { uid: st
   }
   if (imgMatch && req.method === 'DELETE') {
     await db.prepare('DELETE FROM user_images WHERE id = ?1 AND user_id = ?2').bind(imgMatch[1], uid).run();
+    return json({ ok: true });
+  }
+
+  if (pathname === '/api/videos' && req.method === 'GET') {
+    const res = await db
+      .prepare(
+        'SELECT id, prompt, seconds, created_at FROM user_videos WHERE user_id = ?1 AND url IS NOT NULL ORDER BY created_at DESC LIMIT 100',
+      )
+      .bind(uid)
+      .all<{ id: string; prompt: string | null; seconds: number; created_at: number }>();
+    return json({ videos: res.results || [] });
+  }
+
+  // The clip itself, served from this origin: the engine's own link would need a signed-in session
+  // there and may expire, and a same-origin response is what lets the player seek and the download
+  // button save the file.
+  const vidFile = pathname.match(/^\/api\/videos\/([A-Za-z0-9_-]+)\/file$/);
+  if (vidFile && req.method === 'GET') {
+    const row = await db
+      .prepare('SELECT url FROM user_videos WHERE id = ?1 AND user_id = ?2')
+      .bind(vidFile[1], uid)
+      .first<{ url: string | null }>();
+    if (!row?.url || !/^https:\/\//.test(row.url)) return json({ error: 'That video is not ready yet.' }, 404);
+    const range = req.headers.get('Range');
+    let upstream: Response;
+    try {
+      upstream = await fetch(row.url, range ? { headers: { Range: range } } : {});
+    } catch {
+      return json({ error: 'Could not load that video.' }, 502);
+    }
+    if (!upstream.ok) return json({ error: 'Could not load that video.' }, 502);
+    const headers = new Headers();
+    headers.set('Content-Type', upstream.headers.get('Content-Type') || 'video/mp4');
+    headers.set('Cache-Control', 'private, max-age=3600');
+    headers.set('Accept-Ranges', upstream.headers.get('Accept-Ranges') || 'bytes');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    const len = upstream.headers.get('Content-Length');
+    if (len) headers.set('Content-Length', len);
+    const cr = upstream.headers.get('Content-Range');
+    if (cr) headers.set('Content-Range', cr);
+    return new Response(upstream.body, { status: upstream.status, headers });
+  }
+
+  const vidMatch = pathname.match(/^\/api\/videos\/([A-Za-z0-9_-]+)$/);
+  if (vidMatch && req.method === 'DELETE') {
+    await db.prepare('DELETE FROM user_videos WHERE id = ?1 AND user_id = ?2').bind(vidMatch[1], uid).run();
     return json({ ok: true });
   }
   return json({ error: 'Not found' }, 404);

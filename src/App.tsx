@@ -4,10 +4,11 @@ import { ENGINE_BRAND, brandFor } from './lib/agentBrand';
 import { NovaAsterisk } from './components/NovaAsterisk';
 import { SideDrawer, ChatSession } from './components/SideDrawer';
 import { saveImageToHistory } from './components/SoraExtras';
-import LibraryView from './components/LibraryView';
+import ImagesView, { type GalleryImage } from './components/ImagesView';
 import SettingsView from './components/SettingsView';
+import LinkCheckView from './components/LinkCheckView';
 import ConnectionsView from './components/ConnectionsView';
-import { Plug } from 'lucide-react';
+import { Plug, ShieldQuestion } from 'lucide-react';
 import { RELEASE } from './release';
 import AppearanceView, { type ThemeMode } from './components/AppearanceView';
 import LanguageView from './components/LanguageView';
@@ -33,7 +34,8 @@ import { SiteCheck } from './components/SiteCheck';
 import { PyRunner } from './components/PyRunner';
 import { CodeReviewModal, PromptLibraryModal } from './components/AiFeatures';
 import { streamChat } from './lib/chatStream';
-import { loadChatsFromD1, loadChatMessagesFromD1, saveMessagesToD1, saveChatToD1, deleteChatFromD1 } from './lib/d1Chats';
+import { humanError } from './lib/chatErrors';
+import { loadChatsFromD1, loadChatMessagesFromD1, saveMessagesToD1, saveChatToD1, deleteChatFromD1, isDeletedChat, rememberDeletedChat } from './lib/d1Chats';
 import type { ChatMode, ModelMode } from './server/chatModes';
 import { synthesizeCode } from './components/NovaCodeEngine';
 import { generateSmartResponse } from './server/novaIntelligence';
@@ -57,7 +59,6 @@ import {
   Sun,
   Moon,
   Sparkles,
-  LogOut,
   Smartphone,
   AlertTriangle,
   BookMarked,
@@ -71,7 +72,7 @@ import {
   Lightbulb,
   LayoutGrid,
   ScanSearch,
-  Paperclip, Image as ImageIcon, X, Zap, ChevronDown, AudioLines, SquarePen, Globe } from 'lucide-react';
+  Paperclip, Image as ImageIcon, X, Zap, ChevronDown, AudioLines, SquarePen, Square, Globe } from 'lucide-react';
 
 // Ready-made image style templates. The suffix is appended to the user's prompt
 // when generating, so one tap gives a consistent look without prompt engineering.
@@ -89,8 +90,6 @@ const IMAGE_STYLES: Array<{ id: string; label: string; suffix: string }> = [
 const SORA_LANG_AR = (() => {
   try { return /(?:^|;\s*)lang=ar(?:;|$)/.test(document.cookie); } catch { return false; }
 })();
-const SORA_LOGOUT_LABEL = SORA_LANG_AR ? 'تسجيل الخروج من سورا' : 'Log out of Sora';
-const SORA_LOGOUT_ARIA = SORA_LANG_AR ? 'تسجيل الخروج' : 'Log out';
 
 installAppI18n();
 
@@ -162,7 +161,7 @@ export default function App() {
   });
   const [activeModule, setActiveModule] = useState<WorkspaceModule>('console');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [overlay, setOverlay] = useState<'library' | 'settings' | 'feedback' | 'appearance' | 'language' | null>(null);
+  const [overlay, setOverlay] = useState<'images' | 'settings' | 'feedback' | 'appearance' | 'language' | 'linkcheck' | null>(null);
   const [searchSignal, setSearchSignal] = useState(0);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
@@ -256,8 +255,22 @@ export default function App() {
 
   const [inputMessage, setInputMessage] = useState('');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // Admin flag exactly as the worker reported it for this session.
+  const [staffFlag, setStaffFlag] = useState(false);
+  // Ownership is the server's answer about this session's account, not a client-side guess.
+  const [ownerFlag, setOwnerFlag] = useState(false);
+  // A short, honest line when something the person asked for did not happen.
+  const [notice, setNotice] = useState('');
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(''), 7000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  // One controller per reply in flight, so the stop control can end exactly that request.
+  const abortRef = useRef<AbortController | null>(null);
+  const stoppedRef = useRef(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [modelMode, setModelMode] = useState<ModelMode>('fast');
@@ -364,7 +377,16 @@ export default function App() {
     let alive = true;
     fetch('/api/session', { credentials: 'same-origin' })
       .then((r) => r.json())
-      .then((d: any) => { if (alive && d && d.authenticated) setWorkerSignedIn(true); })
+      .then((d: any) => {
+        if (!alive || !d || !d.authenticated) return;
+        setWorkerSignedIn(true);
+        // The flag comes from the server session, so the row can only appear for a session the
+        // worker itself stamped. The pages stay gated on their own.
+        // The panel row appears for anyone the server calls staff, which now includes the owner
+        // even on a session issued before the owner role existed.
+        setStaffFlag(d.admin === true || d.owner === true);
+        setOwnerFlag(d.owner === true);
+      })
       .catch(() => {});
     return () => { alive = false; };
   }, []);
@@ -410,13 +432,24 @@ export default function App() {
     } catch (err: any) {
       console.warn('Sign out error:', err.message);
     }
+    // /logout is the path that revokes this session's signature on the worker and clears the
+    // cookie. The cookie is the real credential, so clearing Firebase alone would leave the
+    // session alive on the server. Only the button moved; what it does is unchanged.
+    window.location.assign('/logout');
   };
 
   // Hydrate sessions from IndexedDB on startup
   useEffect(() => {
     loadSessionsFromIDB().then(async (idbSessions) => {
       if (idbSessions && idbSessions.length > 0) {
-        setSessions(idbSessions);
+        // Merge instead of replace, and drop anything this browser deleted: a stale IndexedDB copy
+        // was one of the ways a deleted conversation came back on the next visit.
+        setSessions(prev => {
+          const map = new Map<string, ChatSession>();
+          prev.forEach(s => { if (!isDeletedChat(s.id)) map.set(s.id, s); });
+          idbSessions.forEach(s => { if (!isDeletedChat(s.id)) map.set(s.id, s); });
+          return Array.from(map.values());
+        });
       }
       // Pick up where the user left off: reopen the chat they had open in the last 12 hours.
       try {
@@ -542,6 +575,13 @@ export default function App() {
   }, [fontScale]);
 
 
+  // Stop the reply that is arriving now and keep the words that already came.
+  const handleStop = () => {
+    stoppedRef.current = true;
+    try { abortRef.current?.abort(); } catch {}
+    abortRef.current = null;
+  };
+
   // Re-answer the user question that produced a given assistant reply.
   const handleRegenerate = (assistantMsgId: string) => {
     if (isLoading) return;
@@ -565,6 +605,25 @@ export default function App() {
     }
     setAttachmentNotice(errors.join(' '));
     if (errors.length) {
+      window.setTimeout(() => setAttachmentNotice(''), 4000);
+    }
+  };
+
+  // Editing one of his own pictures starts where every edit starts: the picture attached to the
+  // composer, with image mode on, so the next thing he types is an instruction about it.
+  const handleEditGalleryImage = async (img: GalleryImage) => {
+    try {
+      const res = await fetch('/api/images/' + encodeURIComponent(img.id), { credentials: 'same-origin' });
+      if (!res.ok) throw new Error('missing');
+      const blob = await res.blob();
+      const name = ((img.prompt || 'sora-image').slice(0, 30).replace(/[^\w\-]+/g, '-') || 'sora-image') + '.png';
+      await handlePickFiles([new File([blob], name, { type: blob.type || 'image/png' })]);
+      setOverlay(null);
+      setActiveModule('console');
+      setImageMode(true);
+      window.setTimeout(() => inputRef.current?.focus(), 50);
+    } catch {
+      setAttachmentNotice(langIsAr() ? 'مش قادر أفتح الصورة دي للتعديل' : 'Could not open that image for editing');
       window.setTimeout(() => setAttachmentNotice(''), 4000);
     }
   };
@@ -751,7 +810,10 @@ export default function App() {
       return;
     }
 
-    if (imagePrompt && outgoingAttachments.length === 0) {
+    // A picture attached in image mode is the starting point for an edit, not something to describe:
+    // it goes to the model with the instruction. Any other attachment stays a chat message.
+    const editSource = imageMode ? outgoingAttachments.find(a => a.kind === 'image' && !!a.dataUrl) : undefined;
+    if (imagePrompt && (outgoingAttachments.length === 0 || editSource)) {
       const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const styleSuffix = IMAGE_STYLES.find(s => s.id === imageStyle)?.suffix || '';
       const styledPrompt = styleSuffix ? `${imagePrompt}${styleSuffix}` : imagePrompt;
@@ -764,6 +826,9 @@ export default function App() {
             aspectRatio,
             provider: modelPreference,
             ...(arText.trim() ? { arText: arText.trim(), arPosition: arPos, arSize: arSize || undefined, arColor } : {}),
+            ...(editSource?.dataUrl
+              ? { sourceImage: { mimeType: editSource.mimeType, data: editSource.dataUrl.split(',')[1] || '' } }
+              : {}),
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -815,6 +880,9 @@ export default function App() {
       const text = acc;
       setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, content: text } : m)));
     };
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    stoppedRef.current = false;
     try {
       const result = await streamChat(
         {
@@ -844,11 +912,26 @@ export default function App() {
             return;
           }
           if (flushTimer === null) flushTimer = window.setTimeout(flush, 60);
-        }
+        },
+        ctrl.signal
       );
       if (flushTimer !== null) window.clearTimeout(flushTimer);
       streamingRef.current = false;
       setStreamingActive(false);
+      abortRef.current = null;
+
+      // The person pressed stop: keep the partial words and mark the reply as stopped.
+      if (!result.ok && result.aborted) {
+        const wasStopped = stoppedRef.current;
+        stoppedRef.current = false;
+        setMessages(prev =>
+          started
+            ? prev.map(m => (m.id === aiId ? { ...m, content: acc, stopped: wasStopped } : m))
+            : [...prev, { id: aiId, role: 'assistant' as const, content: '', timestamp: stamp, stopped: true }]
+        );
+        setIsLoading(false);
+        return;
+      }
 
       if (result.ok) {
         const finalFields = {
@@ -876,16 +959,18 @@ export default function App() {
         return;
       }
 
-      // Server answered with an error (e.g. selected engine not configured): show it, don't silently swap engines.
+      // The provider failed. Keep the raw text in the console for us, and show the person words they can act on.
+      console.warn('chat provider error:', result.error, result.provider || '');
+      const shown = humanError(result.error, langIsAr());
       if (started) {
-        setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, content: acc } : m)));
+        setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, content: acc, error: shown } : m)));
       } else {
         setMessages(prev => [...prev, {
           id: aiId,
           role: 'assistant',
-          content: result.error,
+          content: '',
           timestamp: stamp,
-          provider: result.provider
+          error: shown
         }]);
       }
       setIsLoading(false);
@@ -895,12 +980,23 @@ export default function App() {
       streamingRef.current = false;
       setStreamingActive(false);
       if (started) {
-        // The connection dropped mid-reply: keep what arrived.
-        setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, content: acc } : m)));
+        // The connection dropped mid-reply, or the person stopped it: keep what arrived.
+        const wasStopped = stoppedRef.current;
+        stoppedRef.current = false;
+        setMessages(prev => prev.map(m => (m.id === aiId ? { ...m, content: acc, stopped: wasStopped } : m)));
         setIsLoading(false);
         return;
       }
-      // Server unreachable: fall back to the local engineering engine
+      // Server unreachable and nothing arrived: tell the person, do not fake a reply.
+      setMessages(prev => [...prev, {
+        id: aiId,
+        role: 'assistant',
+        content: '',
+        timestamp: stamp,
+        error: humanError('network', langIsAr())
+      }]);
+      setIsLoading(false);
+      return;
     }
 
     setTimeout(() => {
@@ -1039,13 +1135,24 @@ export default function App() {
     }
   };
 
-  const handleDeleteSession = (id: string) => {
-    setSessions(prev => prev.filter(s => s.id !== id));
-    deleteSessionFromIDB(id).catch(() => {});
-    deleteChatFromD1(id).catch(() => {});
-    if (firebaseUser?.uid) {
-      deleteSessionFromFirestore(id, firebaseUser.uid).catch(() => {});
+  // Deleting is permanent and happens on the server, so nothing is removed from the screen until the
+  // server has said it is gone. A failure keeps the conversation and says why.
+  const handleDeleteSession = async (id: string) => {
+    // Recorded before the request so a failed or slow delete cannot let a local copy come back.
+    rememberDeletedChat(id);
+    try {
+      await deleteChatFromD1(id);
+    } catch (err: any) {
+      setNotice(err?.message || (langIsAr() ? 'مش قادر أمسح المحادثة دلوقتي.' : 'Could not delete that conversation.'));
+      return;
     }
+    try {
+      if (firebaseUser?.uid) await deleteSessionFromFirestore(id, firebaseUser.uid);
+    } catch {
+      setNotice(langIsAr() ? 'اتمسحت من السيرفر، بس النسخة السحابية لسه — هتتشال في المحاولة الجاية.' : 'Deleted on the server, but the cloud copy is still there; it will be retried.');
+    }
+    deleteSessionFromIDB(id).catch(() => {});
+    setSessions(prev => prev.filter(s => s.id !== id));
     if (activeSessionId === id) {
       handleStartNewChat();
     }
@@ -1060,6 +1167,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0d0d0d] text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      {/* Something the person asked for did not happen, said plainly and then it goes. */}
+      {notice && (
+        <div className="fixed top-3 inset-x-3 z-[90] mx-auto max-w-md rounded-xl bg-red-600 text-white text-[13px] leading-relaxed px-4 py-3 shadow-lg">
+          {notice}
+        </div>
+      )}
       {/* Clean Three-Zone Responsive Header: Zero Overlap */}
       <header className="sticky top-0 z-30 w-full bg-slate-50 dark:bg-[#0d0d0d]">
         <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
@@ -1078,15 +1191,6 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             {firebaseUser || workerSignedIn ? (
               <>
-              {/* Sign out sits in the header, not only inside the menu: he went looking for it and found nothing. */}
-              <a
-                href="/logout"
-                className="inline-flex items-center justify-center h-10 px-3 rounded-full border border-slate-200 dark:border-[#2a2a2a] bg-white dark:bg-[#1b1b1b] text-slate-700 dark:text-slate-200 text-[13px] font-medium hover:bg-slate-100 dark:hover:bg-[#242424] transition-colors whitespace-nowrap"
-                title={SORA_LOGOUT_LABEL}
-                aria-label={SORA_LOGOUT_ARIA}
-              >
-                {langIsAr() ? 'خروج' : 'Sign out'}
-              </a>
               <button
                 type="button"
                 onClick={() => setDrawerOpen(true)}
@@ -1170,9 +1274,16 @@ export default function App() {
                 className="flex-1 flex flex-col justify-end w-full px-4 pb-3"
                 style={{ paddingBottom: composerHeight ? composerHeight + 12 : 130 }}
               >
-                <div className="w-full max-w-2xl mx-auto flex flex-col items-end gap-2">
+                <div className="w-full max-w-2xl mx-auto flex flex-col items-start gap-2">
+                  <div className="w-full mb-1">
+                    <div className="text-[10px] font-mono uppercase tracking-[0.16em] text-slate-400 dark:text-neutral-500">SORA</div>
+                    <p className="mt-1 text-[15px] leading-relaxed text-slate-600 dark:text-neutral-300">
+                      {langIsAr() ? 'اسأل عن أي حاجة، أو ابدأ بصورة.' : 'Ask anything, or start with an image.'}
+                    </p>
+                  </div>
                   {[
-                    { text: langIsAr() ? 'إنشاء صورة' : 'Create an image', icon: ImageIcon, act: () => { setImageMode(true); inputRef.current?.focus(); } }
+                    { text: langIsAr() ? 'إنشاء صورة' : 'Create an image', icon: ImageIcon, act: () => { setImageMode(true); inputRef.current?.focus(); } },
+                    { text: langIsAr() ? 'استوديو سورا' : 'Sora Studio', icon: Images, act: () => setOverlay('images') }
                   ].map(({ text, icon: RowIcon, act }) => (
                     <button
                       key={text}
@@ -1190,6 +1301,7 @@ export default function App() {
               <ConversationView
                 messages={messages}
                 isLoading={isLoading && !streamingActive}
+                isStreaming={streamingActive}
                 isDark={isDark}
                 currentModel={brandFor(modelPreference).name}
                 onRunCode={(code, lang) => setRunCodeModal({ open: true, code, language: lang })}
@@ -1238,6 +1350,44 @@ export default function App() {
             {/* Attach sheet: five rows, exactly the reference's list */}
             {plusMenuOpen && (
               <div className="absolute bottom-full mb-3 start-0 rtl:start-auto rtl:end-0 p-2 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131313] text-slate-800 dark:text-slate-200 text-sm z-40 w-64">
+                {/* The two controls that used to sit in the bar live here now: the web search switch
+                    and the speed/mode choice, one tap away instead of always in his face. */}
+                <button
+                  type="button"
+                  onClick={() => setWebSearch(!webSearch)}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-[#1c1c1c] cursor-pointer"
+                  aria-pressed={webSearch}
+                >
+                  <span className="flex items-center gap-2">
+                    <Globe className="w-4 h-4" />
+                    {langIsAr() ? 'بحث في الويب' : 'Search the web'}
+                  </span>
+                  <span className={'text-[11px] font-semibold ' + (webSearch ? 'text-emerald-500' : 'text-slate-400 dark:text-neutral-500')}>
+                    {webSearch ? (langIsAr() ? 'مشغّل' : 'On') : (langIsAr() ? 'مقفول' : 'Off')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const order: Array<typeof modelMode> = ['fast', 'expert', 'heavy', 'build', 'auto'];
+                    const next = order[(order.indexOf(modelMode) + 1) % order.length];
+                    setModelMode(next);
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-[#1c1c1c] cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Zap className="w-4 h-4" />
+                    {langIsAr() ? 'الوضع' : 'Mode'}
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400">
+                    {modelMode === 'fast' ? (langIsAr() ? 'سريع' : 'Fast')
+                      : modelMode === 'expert' ? (langIsAr() ? 'الخبير' : 'Expert')
+                      : modelMode === 'heavy' ? (langIsAr() ? 'هيڤي' : 'Heavy')
+                      : modelMode === 'build' ? 'Build'
+                      : (langIsAr() ? 'تلقائي' : 'Auto')}
+                  </span>
+                </button>
+                <div className="my-1 h-px bg-slate-200 dark:bg-[#232323]" />
                 {[
                   { key: 'camera', label: langIsAr() ? 'كاميرا' : 'Camera', Icon: Camera },
                   { key: 'gallery', label: langIsAr() ? 'معرض الصور' : 'Photo gallery', Icon: Images },
@@ -1260,6 +1410,14 @@ export default function App() {
                   </button>
                 ))}
                 <div className="h-px bg-slate-200 dark:bg-slate-800 my-1" />
+                <button
+                  type="button"
+                  onClick={() => { setPlusMenuOpen(false); setOverlay('linkcheck'); }}
+                  className="w-full px-3 py-2.5 rounded-xl transition-colors flex items-center justify-between gap-3 hover:bg-slate-100 dark:hover:bg-[#1c1c1c] cursor-pointer"
+                >
+                  <span className="truncate">{langIsAr() ? 'افحص رابط' : 'Check a link'}</span>
+                  <ShieldQuestion className="w-4 h-4 shrink-0 opacity-80" />
+                </button>
                 {[
                   { key: 'skills', label: langIsAr() ? 'المهارات' : 'Skills', Icon: Wand2 },
                   { key: 'links', label: langIsAr() ? 'الروابط' : 'Links', Icon: Link2 }
@@ -1437,110 +1595,98 @@ export default function App() {
                 }}
               />
 
-              <textarea
-                ref={inputRef as unknown as React.RefObject<HTMLTextAreaElement>}
-                rows={1}
-                value={inputMessage}
-                onChange={(e) => {
-                  setInputMessage(e.target.value);
-                  const el = e.currentTarget;
-                  el.style.height = 'auto';
-                  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    handleSendMessage();
-                  }
-                }}
-                onPaste={(e) => {
-                  const pasted = Array.from(e.clipboardData?.files || []);
-                  if (pasted.length) {
-                    e.preventDefault();
-                    void handlePickFiles(pasted);
-                  }
-                }}
-                placeholder={
-                  imageMode
-                    ? (langIsAr() ? 'اوصف الصورة اللي عايزها…' : 'Describe the image to generate…')
-                    : pendingAttachments.length
-                    ? (langIsAr() ? 'اكتب رسالة عن الملفات دي (اختياري)…' : 'Add a message about these files (optional)…')
-                    : langIsAr() ? 'اكتب لسورا أي حاجة…' : 'Ask Sora anything…'
-                }
-                className="w-full resize-none bg-transparent border-none outline-none text-[15px] leading-6 px-2 pt-2.5 pb-1 placeholder:text-slate-400 dark:placeholder:text-slate-500 select-text overflow-y-auto"
-                style={{ maxHeight: 120 }}
-              />
+              {/* One row, the shape he pointed at: send arrow, microphone, the field, and the
+                  picture button. The mode and web-search controls moved into that button's sheet
+                  rather than sitting in the bar, so the bar says four things and nothing else. */}
+              <div className="flex items-end gap-1.5 px-1 pb-1">
+                {isLoading ? (
+                  <button
+                    type="button"
+                    onClick={handleStop}
+                    className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center border border-slate-300 dark:border-[#3a3a3a] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1c1c1c] transition-colors cursor-pointer"
+                    aria-label={langIsAr() ? 'إيقاف' : 'Stop'}
+                    title={langIsAr() ? 'إيقاف الرد' : 'Stop the reply'}
+                  >
+                    <Square className="w-3.5 h-3.5" fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSendMessage()}
+                    disabled={!inputMessage.trim() && pendingAttachments.length === 0}
+                    className={`w-9 h-9 shrink-0 rounded-full flex items-center justify-center transition-opacity cursor-pointer ${
+                      inputMessage.trim() || pendingAttachments.length
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-black'
+                        : 'bg-slate-200 dark:bg-[#242424] text-slate-400 dark:text-neutral-500'
+                    }`}
+                    aria-label={langIsAr() ? 'إرسال' : 'Send'}
+                    title={langIsAr() ? 'إرسال' : 'Send'}
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                )}
 
-              <div className="flex items-center gap-1.5">
-                {/* One pill, two states: Talk with a waveform when empty, Send with an arrow once there is text */}
                 <button
                   type="button"
-                  onClick={() => {
-                    if (inputMessage.trim() || pendingAttachments.length) handleSendMessage();
-                    else setVoiceModalOpen(true);
+                  onClick={() => setVoiceModalOpen(true)}
+                  className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center border border-slate-300 dark:border-[#3a3a3a] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1c1c1c] transition-colors cursor-pointer"
+                  aria-label={langIsAr() ? 'تكلم' : 'Talk'}
+                  title={langIsAr() ? 'تكلم' : 'Talk'}
+                >
+                  <Mic className="w-4 h-4" />
+                </button>
+
+                <textarea
+                  ref={inputRef as unknown as React.RefObject<HTMLTextAreaElement>}
+                  rows={1}
+                  value={inputMessage}
+                  onChange={(e) => {
+                    setInputMessage(e.target.value);
+                    const el = e.currentTarget;
+                    el.style.height = 'auto';
+                    el.style.height = Math.min(el.scrollHeight, 120) + 'px';
                   }}
-                  className={`justify-center rounded-full flex items-center transition-colors cursor-pointer shrink-0 ${
-                    inputMessage.trim() || pendingAttachments.length
-                      ? 'w-9 h-9 bg-slate-900 dark:bg-white text-white dark:text-black'
-                      : 'h-9 min-w-[78px] gap-1.5 px-3 text-[13px] font-medium bg-slate-900 dark:bg-white text-white dark:text-black'
-                  }`}
-                  aria-label={
-                    inputMessage.trim() || pendingAttachments.length
-                      ? (langIsAr() ? 'إرسال' : 'Send')
-                      : (langIsAr() ? 'تكلم' : 'Talk')
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleSendMessage();
+                    }
+                  }}
+                  onPaste={(e) => {
+                    const pasted = Array.from(e.clipboardData?.files || []);
+                    if (pasted.length) {
+                      e.preventDefault();
+                      void handlePickFiles(pasted);
+                    }
+                  }}
+                  placeholder={
+                    imageMode
+                      ? pendingAttachments.some((a) => a.kind === 'image')
+                        ? (langIsAr() ? 'اوصف التغيير اللي عايزه في الصورة…' : 'Describe the change you want in this picture…')
+                        : (langIsAr() ? 'اوصف الصورة اللي عايزها…' : 'Describe the image to generate…')
+                      : pendingAttachments.length
+                      ? (langIsAr() ? 'اكتب رسالة عن الملفات دي (اختياري)…' : 'Add a message about these files (optional)…')
+                      : langIsAr() ? 'اكتب لسورا أي حاجة…' : 'Ask Sora anything…'
                   }
-                >
-                  {inputMessage.trim() || pendingAttachments.length ? <ArrowUp className="w-4 h-4" /> : <AudioLines className="w-4 h-4" />}
-                  {!(inputMessage.trim() || pendingAttachments.length) && <span>{langIsAr() ? 'تكلم' : 'Talk'}</span>}
-                </button>
-
-                                <button
-                  type="button"
-                  onClick={() => setWebSearch(!webSearch)}
-                  className={`h-9 rounded-full border flex items-center justify-center px-2.5 transition-colors shrink-0 cursor-pointer ${
-                    webSearch
-                      ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white bg-slate-100 dark:bg-[#1f1f1f]'
-                      : 'border-slate-300 dark:border-[#3a3a3a] text-slate-600 dark:text-slate-200 hover:border-slate-400 dark:hover:border-[#555]'
-                  }`}
-                  title={langIsAr() ? 'بحث في الويب' : 'Search the web'}
-                  aria-label={langIsAr() ? 'بحث في الويب' : 'Search the web'}
-                  aria-pressed={webSearch}
-                >
-                  <Globe className="w-4 h-4" />
-                </button>
+                  className="flex-1 min-w-0 resize-none bg-transparent border-none outline-none text-[15px] leading-6 px-1 py-1.5 placeholder:text-slate-400 dark:placeholder:text-slate-500 select-text overflow-y-auto"
+                  style={{ maxHeight: 120 }}
+                />
 
                 <button
                   type="button"
-                  onClick={() => { setModelSheetOpen(v => !v); setPlusMenuOpen(false); }}
-                  className="h-9 rounded-full border border-slate-300 dark:border-[#3a3a3a] flex items-center gap-1 px-2.5 text-[12px] font-medium text-slate-800 dark:text-slate-100 transition-colors shrink-0 cursor-pointer"
-                  title={langIsAr() ? 'اختر الوضع' : 'Choose a mode'}
-                  aria-label={langIsAr() ? 'اختر الوضع' : 'Choose a mode'}
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  <span>{modelMode === 'fast' ? (langIsAr() ? 'سريع' : 'Fast')
-                    : modelMode === 'expert' ? (langIsAr() ? 'الخبير' : 'Expert')
-                    : modelMode === 'heavy' ? (langIsAr() ? 'هيڤي' : 'Heavy')
-                    : modelMode === 'build' ? 'Build'
-                    : (langIsAr() ? 'تلقائي' : 'Auto')}</span>
-                  <ChevronDown className="w-3 h-3 opacity-70" />
-                </button>
-
-                <div className="flex-1" />
-
-                <button
-                  type="button"
-                  onClick={() => setPlusMenuOpen(!plusMenuOpen)}
-                  className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                  onClick={() => { setPlusMenuOpen(!plusMenuOpen); setModelSheetOpen(false); }}
+                  className={`w-9 h-9 shrink-0 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
                     plusMenuOpen || imageMode
                       ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white'
                       : 'border-slate-300 dark:border-[#3a3a3a] text-slate-600 dark:text-slate-200 hover:border-slate-400 dark:hover:border-[#555]'
                   }`}
-                  title={langIsAr() ? 'خيارات أخرى' : 'More actions'}
-                  aria-label={langIsAr() ? 'خيارات أخرى' : 'More actions'}
+                  title={langIsAr() ? 'صورة أو ملف' : 'Image or file'}
+                  aria-label={langIsAr() ? 'صورة أو ملف' : 'Image or file'}
                 >
-                  <Plus className="w-4 h-4" />
+                  <ImageIcon className="w-4 h-4" />
                 </button>
               </div>
+
             </div>
           </div>
         </div>
@@ -1585,13 +1731,12 @@ export default function App() {
         />
       )}
 
-      {overlay === 'library' && (
-        <LibraryView
+      {overlay === 'images' && (
+        <ImagesView
           isDark={isDark}
-          files={sessions.map((s) => ({ id: s.id, title: s.title, createdAt: (s as unknown as { updatedAt?: number }).updatedAt || 0 }))}
+          owner={ownerFlag}
           onClose={() => setOverlay(null)}
-          onDeleteFile={(id) => handleDeleteSession(id)}
-          onNewChat={handleStartNewChat}
+          onEdit={(img) => void handleEditGalleryImage(img)}
         />
       )}
       {overlay === 'settings' && (
@@ -1602,6 +1747,7 @@ export default function App() {
           onOpenLanguage={() => setOverlay('language')}
           onClose={() => setOverlay(null)}
           onOpenFeedback={() => setOverlay('feedback')}
+          onSignOut={handleSignOut}
           email={firebaseUser?.email || undefined}
           version={RELEASE.version}
           modelPreference={modelPreference}
@@ -1623,12 +1769,17 @@ export default function App() {
       {overlay === 'language' && (
         <LanguageView isDark={isDark} onClose={() => setOverlay('settings')} />
       )}
+      {overlay === 'linkcheck' && (
+        <LinkCheckView isDark={isDark} onClose={() => setOverlay(null)} />
+      )}
       {overlay === 'feedback' && (
         <FeedbackView isDark={isDark} onClose={() => setOverlay('settings')} />
       )}
 
       {/* Side Vault, Session History & System Persona Injector Drawer */}
       <SideDrawer
+        isStaff={staffFlag}
+        isOwner={ownerFlag}
         isOpen={drawerOpen}
         searchFocusSignal={searchSignal}
         onClose={() => setDrawerOpen(false)}
@@ -1657,7 +1808,7 @@ export default function App() {
         onOpenUsernameModal={() => setUsernameModalOpen(true)}
         onRenameSession={handleRenameSession}
         onMoveSession={handleMoveSession}
-        onOpenLibrary={() => { setDrawerOpen(false); setOverlay('library'); }}
+        onOpenImages={() => { setDrawerOpen(false); setOverlay('images'); }}
         onOpenSettings={() => { setDrawerOpen(false); setOverlay('settings'); }}
         firebaseUser={firebaseUser}
         onGoogleSignIn={handleGoogleSignIn}

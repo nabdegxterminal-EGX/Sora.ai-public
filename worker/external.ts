@@ -153,7 +153,7 @@ export async function runChain(env: ExtEnv, uid: string, messages: Msg[], opts: 
     // A long prompt needs longer to answer than a short one, or the first provider times out on a
     // paste that would have worked. 25s base, plus 1s per 10k characters, capped at 2 minutes.
     const totalChars = messages.reduce((n, m) => n + m.content.length, 0);
-    const waitMs = Math.min(120000, 25000 + Math.round(totalChars / 10000) * 1000);
+    const waitMs = Math.min(120000, 15000 + Math.round(totalChars / 10000) * 1000);
     const timer = setTimeout(() => ctl.abort(), waitMs);
     try {
       const res = await fetch(row.base_url + '/chat/completions', {

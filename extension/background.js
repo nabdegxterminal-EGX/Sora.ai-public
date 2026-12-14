@@ -4,6 +4,8 @@
 // what it saw. It never reads cookies, storage, or password fields, and it never sends the page's
 // HTML - only the visible text and the links, which is what the agent needs to decide the next step.
 
+import { requireAccess } from './access.js';
+
 const TICK_ALARM = 'sora-agent-tick';
 const POLL_MS = 4000;
 const MAX_ACTIONS_PER_RUN = 40;
@@ -162,6 +164,8 @@ async function execute(task, action) {
         ? action.url
         : 'https://duckduckgo.com/html/?q=' + encodeURIComponent(action.query || '');
     if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'only http(s) URLs are allowed' };
+    const gate = await requireAccess(url);
+    if (!gate.ok) return { ok: false, error: gate.error, needsPermission: gate.host };
     const tab = await taskTab(task.id);
     await chrome.tabs.update(tab.id, { url });
     await waitForLoad(tab.id);
@@ -174,6 +178,8 @@ async function execute(task, action) {
     const links = await inject(tab.id, { type: 'links' });
     const hit = (links.links || []).find((l) => Number(l.index) === Number(action.index));
     if (!hit) return { ok: false, error: 'no link number ' + action.index + ' on this page' };
+    const gate = await requireAccess(hit.href);
+    if (!gate.ok) return { ok: false, error: gate.error, needsPermission: gate.host };
     await chrome.tabs.update(tab.id, { url: hit.href });
     await waitForLoad(tab.id);
     await sleep(600);
@@ -181,6 +187,9 @@ async function execute(task, action) {
   }
 
   const tab = await taskTab(task.id);
+  // Every other action runs inside the page, so the site must be granted before we touch it.
+  const gate = await requireAccess(tab.url || '');
+  if (!gate.ok) return { ok: false, error: gate.error, needsPermission: gate.host };
   const result = await inject(tab.id, action);
   if (action.type === 'click' || action.type === 'type' || action.type === 'press') {
     await sleep(900);

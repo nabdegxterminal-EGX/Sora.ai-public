@@ -2,32 +2,94 @@
 // The built UI (dist/) is served by Workers Static Assets; only /api/* reaches this code.
 import { connect } from 'cloudflare:sockets';
 import { normalizeChatAttachments, buildAttachmentContext } from '../src/server/attachments.ts';
-import { queryGroqChat, getAvailableGroqModel, buildSystemPrompt, openGroqStream } from '../src/server/groqClient.ts';
+import {
+  SPEECH_STT_MODEL,
+  SPEECH_TTS_MODEL_AR,
+  clipName,
+  SPEECH_MAX_CHARS,
+  SPEECH_MAX_AUDIO_BYTES,
+  SPEECH_CALLS_PER_DAY,
+  SPEECH_NO_KEY,
+  SPEECH_DAY_LIMIT,
+  speechFailure,
+  ttsBody,
+} from './speech.ts';
+import {
+  PHOTO_MAX_BYTES,
+  PHOTO_EDITS_PER_DAY,
+  PHOTO_NOT_ON,
+  PHOTO_TOO_BIG,
+  PHOTO_UNAVAILABLE,
+  PHOTO_DAY_LIMIT,
+  PHOTO_NOT_A_PICTURE,
+  photoKeys,
+  signParams,
+  uploadEndpoint,
+  downloadEndpoint,
+  basicAuth,
+  transformationFor,
+  countsFor,
+  photoPublicId,
+  photoByteSize,
+  base64Payload,
+  mimeOf,
+} from './cloudinary.ts';
+import { queryGroqChat, getAvailableGroqModel, buildSystemPrompt, buildCompactSystemPrompt, openGroqStream } from '../src/server/groqClient.ts';
+import { readHealth, recordResult, isTrusted } from './providerHealth.ts';
+import { handleAgentsApi } from './agents.ts';
+import { handleDesignApi } from './design.ts';
+import { handleDeckApi } from './deck.ts';
+import { extractMemory, addMemory, memoryContext, handleMemoryApi } from './memory.ts';
+import { handleResearchApi } from './research.ts';
+import { handleCodingApi } from './coding.ts';
 import { normalizeChatMode, modePrefix, normalizeModelMode, modelModePrefix, resolveModelMode } from '../src/server/chatModes.ts';
 import { webSearch, readPage, buildWebBlock, type Source } from './search.ts';
 import { extractUrls, readLink, buildLinkBlock, linkFix } from './linkfetch';
+import { checkLink } from './linkcheck';
 import type { GroqChatMessage } from '../src/server/groqClient.ts';
-import { readSession, langOf, configureFirebase, sessionCookie, handleAuthPage, handleSignIn, handleSignUp, handleOwner, handleLogout, misconfigured, checkQuota } from './auth.ts';
+import { readSession, sessionUsable, sessionCookieFor, langOf, configureFirebase, handleAuthPage, handleSignIn, handleSignUp, handleOwner, handleLogout, misconfigured, checkQuota } from './auth.ts';
 import { handleReset } from './reset.ts';
+import { deleteChatResponse } from './chatDelete.ts';
 import type { D1Db } from './db.ts';
 import { handleConnectionsApi } from './connections.ts';
 import { handleSecurityApi } from './security.ts';
 import { handleExternalApi, runChain } from './external.ts';
 import { drawArabicText } from './artext.ts';
-import { ensureSchema, findUserById, getAccount, upsertAccount, listChats, saveChat, getChat, deleteChat, hitLimit } from './db.ts';
+import { ensureSchema, ensureSessionEpoch, findUserById, getAccount, upsertAccount, listChats, saveChat, getChat, deleteChat, hitLimit } from './db.ts';
 import { verifyIdToken } from './firebase.ts';
+import { DAILY_NEURONS, NEURON, kleinNeurons, schnellNeurons, planAttempts, readBudget, spend, spendQuietly, canAfford, msUntilReset, allowanceMessage, editUnavailable, type BudgetState, type Engine } from './budget.ts';
 import { logoResponse } from './logo.ts';
 import { seoRoute } from './seo.ts';
 import { pwaRoute } from './pwa.ts';
 import { handleAdminPage, handleAdminAction, handleAdminApi, suspendedPage } from './admin.ts';
-import { handleExtrasApi, handleSharedChat } from './extras.ts';
+import { handleExtrasApi, handleSharedChat, videoPending, videoFinish, videoFail } from './extras.ts';
+import { limitUsed } from './db.ts';
+import {
+  VIDEO_MODEL,
+  VIDEO_SECONDS,
+  VIDEO_SIZE,
+  VIDEO_ASPECT,
+  VIDEO_BUSY,
+  VIDEO_UNAVAILABLE,
+  VIDEO_FAILED,
+  VIDEO_DAY_LIMIT,
+  videoCreateFailure,
+  videoStatusFailure,
+} from './video.ts';
 import { handleFeedbackApi, handleFeedbackPage, handleFeedbackDelete } from './feedback.ts';
 import { handleIntentApi, stripBakedText } from './intent.ts';
 import { cutRepetition } from './repeat.ts';
 import { classifyTask, orderBuiltInEngines, type Task } from './route.ts';
 import { handleLabsApi } from './labs.ts';
+import { handlePdfApi } from './pdf.ts';
 import { consumeGuestMessage, createGuest, guestRemaining, guestTrialEnd, readGuest, GUEST_LIMITS } from './guest.ts';
-
+import { VOICE_INSTRUCTION } from './voice.ts';
+import { analyzeUrl } from './urlAnalyzer.ts';
+import { bazaarChat, bazaarChatAny } from './bazaarlink.ts';
+import { freemodelChatAny } from './freemodel.ts';
+import { handleCoderApi } from './codermode.ts';
+import { handleCyberApi } from './cyber.ts';
+import { ADMIN_DAILY_CHAT_MULTIPLIER, ADMIN_MODEL_ORDER, ADMIN_PER_MINUTE, ADMIN_REPLY_BUDGET, OWNER_IDENTITY, OWNER_MODEL_ORDER, OWNER_REPLY_BUDGET, isOwnerAccount, isOwnerUid, ownerUids, roleOf } from './owner.ts';
 export interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> };
   AI?: { run: (model: string, input: Record<string, unknown>) => Promise<any> };
@@ -64,15 +126,23 @@ const LONG_MESSAGE_MAX_PARTS = 24;
 const LONG_MESSAGE_BATCH = 4; // parts read at once, so a huge paste does not take minutes
 const DAILY_IMAGE = 20; // per account, per UTC day
 const DAILY_VIDEO = 20; // per account, per UTC day
-const IMAGE_MODEL = '@cf/black-forest-labs/flux-2-dev'; // Workers AI: free daily neuron allowance
-const IMAGE_STEPS = 12; // quality/cost knob: ~4-5 images a day inside the free allowance at 1024x1024
+// Klein 4B is the primary engine: it makes a picture and it edits one he sends, and it is billed per
+// tile with no step charge, so a 1024x1024 picture costs about 104 of the 10,000 free neurons a day.
+// FLUX.2 [dev] at 12 steps cost about 1,800 for the same picture: five pictures a day.
+const IMAGE_MODEL = '@cf/black-forest-labs/flux-2-klein-4b';
+const IMAGE_MODEL_CHEAP = '@cf/black-forest-labs/flux-1-schnell'; // fallback, and the cheap path
+const CHEAP_STEPS = 4;
+// The vision model is llama 3.2 now: llava-1.5-7b-hf is deprecated on Workers AI (11/20/2026).
+const VISION_MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
 const AIHORDE_BASE = 'https://aihorde.net/api/v2';
 const AIHORDE_MODEL = 'Flux.1-Schnell fp8 (Compact)'; // works on the anonymous key, no account needed
 const AIHORDE_MAX_WAIT = 20; // seconds of predicted queue wait worth sitting through
 const AIHORDE_BUDGET_MS = 22000; // hard cap on submit-and-poll, so a slow queue falls through
 const POLLINATIONS_BASE = 'https://gen.pollinations.ai';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const GEMINI_CHAT_MODEL = 'gemini-4-hydrogen';
+// The free tier gives 20 requests a day per model, so the model id matters: gemini-4-hydrogen was
+// spent after a handful of calls, while this one has its own daily allowance and answers in ~2s.
+const GEMINI_CHAT_MODEL = 'gemini-3.5-flash';
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), {
@@ -255,19 +325,27 @@ async function visionFallback(env: Env, img: { mimeType: string; data: string },
   const bytes = new Array<number>(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const ai = env.AI;
-  const run = () => ai.run('@cf/llava-hf/llava-1.5-7b-hf', { image: bytes, prompt: prompt.slice(0, 1800), max_tokens: 700 });
+  // The model answers in English by default, whatever language the question was in. Ask for his own
+  // language explicitly when he wrote Arabic, so an Arabic question gets an Arabic answer without him
+  // having to ask for it.
+  const ask = ARABIC_RE.test(prompt)
+    ? 'Answer in Arabic, in plain everyday words. ' + prompt
+    : prompt;
+  const run = () => ai.run(VISION_MODEL, { image: bytes, prompt: ask.slice(0, 1800), max_tokens: 700 });
   let out: any;
   try {
     out = await run();
   } catch (err: any) {
     // The model asks for a one-time licence acceptance on the first call of an account.
     if (!/agree|licen[cs]e|5016/i.test(String(err?.message || err))) throw err;
-    await ai.run('@cf/llava-hf/llava-1.5-7b-hf', { prompt: 'agree' });
+    await ai.run(VISION_MODEL, { prompt: 'agree' });
     out = await run();
   }
   const text = typeof out?.description === 'string' ? out.description : typeof out?.response === 'string' ? out.response : '';
+  if (text.trim()) spendQuietly(env.DB, NEURON.visionCall);
   return text.trim() || null;
 }
+
 
 // ---------- /api/chat ----------
 
@@ -294,14 +372,19 @@ function splitForModel(text: string, size: number): string[] {
   return out.length ? out : [text];
 }
 
-async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
+async function chat(req: Request, env: Env, uid?: string, staffRole: 'owner' | 'admin' | 'user' = 'user'): Promise<Response> {
   /**
    * Every engine failed. Say that plainly. Answering from a canned script and labelling it as a model
    * reply would be a fabricated answer, so this path never pretends an engine answered.
    */
-  const noEngineReply = (details: string[]) =>
-    'No AI engine could answer that just now. ' +
-    (details.length ? 'Details: ' + details.join(' | ') : 'Every configured engine failed or timed out. Try again in a moment.');
+  // What he reads when nothing could answer. Plain words in the language he wrote in; the engine names
+  // and error codes go to the server log, where they are useful and where he never has to see them.
+  const noEngineReply = (details: string[], arabic = false) => {
+    if (details.length) console.warn('[Nova] no engine answered:', details.join(' | ').slice(0, 500));
+    return arabic
+      ? 'مفيش محرك قدر يرد دلوقتي. جرّب تاني بعد لحظة.'
+      : 'No engine could answer that just now. Try again in a moment.';
+  };
   try {
     const { message, history, modelPreference, customPersona, attachments, mode: rawMode, modelMode: rawModelMode, stream: rawStream, web: rawWeb } = await readJson(req);
     const chatMode = normalizeChatMode(rawMode);
@@ -405,14 +488,47 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
 
     // The model sheet's mode decides the engine when one is sent. A mode whose own provider has no
     // key still answers, on the closest engine that does, and the reply carries a notice saying so.
-    const modePick = resolveModelMode(modelMode, providerReady, baseMessage);
+    // Memory 2.0: an explicit "remember that ..." is saved, and the few facts that matter for this
+    // message go in front of the model. Nothing is inferred from ordinary messages.
+    let personaForModel = customPersona;
+    if (uid) {
+      const stated = extractMemory(baseMessage);
+      if (stated) await addMemory(env.DB, uid, stated, 'said').catch(() => null);
+      const remembered = await memoryContext(env.DB, uid, baseMessage);
+      if (remembered) {
+        // In the system prompt, and also in front of the message itself. The message path is the one
+        // that already carries search results and file text, so the facts are read by every engine
+        // and by every retry in the chain, not only by the attempt that built this prompt.
+        personaForModel = [customPersona, remembered].filter(Boolean).join('\n\n');
+        messageWithFiles = remembered + '\n\n' + messageWithFiles;
+        textOnlyMessage = remembered + '\n\n' + textOnlyMessage;
+      }
+    }
+
+    // Auto should not hand the question to an engine that is not answering. The answer is read from
+    // what each engine actually did last, so a dead provider is never chosen in the first place.
+    const geminiTrusted = uid ? isTrusted(await readHealth(env.DB, uid, 'gemini'), Date.now()) : false;
+    const modePick = resolveModelMode(modelMode, providerReady, baseMessage, geminiTrusted);
     if (modePick) preference = modePick.provider;
     // What the message asks for decides which engine answers, not only how fast it is.
     const task: Task = classifyTask(baseMessage);
     // A few words gets a few words: the token budget follows the question, so a one-line message
     // cannot come back as an essay (or as that essay repeated).
     const shortAsk = baseMessage.length > 0 && baseMessage.split(/\s+/).filter(Boolean).length <= 8;
-    const replyBudget = shortAsk ? 260 : 1200;
+    // Decided once by the route from the signed session, then used here: the role never comes from
+    // the request body, the query string or the words of the message.
+    const ownerAccount = staffRole === 'owner';
+    const adminAccount = staffRole === 'admin';
+    // How she refers to herself: always as a girl, for every account, in both languages.
+    personaForModel = [personaForModel, VOICE_INSTRUCTION].filter(Boolean).join('\n\n');
+    // The role, not the words: the model is told who it is talking to because the account says so.
+    // Only the owner is told he owns the deployment; an admin is never told that.
+    if (ownerAccount) personaForModel = [personaForModel, OWNER_IDENTITY].filter(Boolean).join('\n\n');
+    // The owner and the admins he promotes get room for a real answer and only the strongest models
+    // on the key; everyone else keeps the ordinary budget and the ordinary chain.
+    const replyBudget = ownerAccount ? OWNER_REPLY_BUDGET : adminAccount ? ADMIN_REPLY_BUDGET : shortAsk ? 260 : 1200;
+    // Three tiers: the owner's strongest chain, the admin's mid-tier, and the ordinary chain.
+    const modelOrder = ownerAccount ? OWNER_MODEL_ORDER : adminAccount ? ADMIN_MODEL_ORDER : undefined;
     const modeNotice = modePick?.notice ?? null;
     const modeFields = { mode: modelMode, modeNotice };
 
@@ -420,8 +536,10 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
     const chainMode: 'fast' | 'expert' | 'auto' = modelMode === 'expert' || modelMode === 'fast' ? modelMode : 'auto';
     if (uid) {
       try {
-        const systemMsg = { role: 'system' as const, content: buildSystemPrompt(customPersona) };
-        const prior = buildHistory(6, 12000).map((m: any) => ({
+        const systemMsg = { role: 'system' as const, content: buildSystemPrompt(personaForModel) };
+        // Twelve turns, not six: an instruction given a few messages ago was being dropped, which
+        // reads to the person as the assistant ignoring what they asked for.
+        const prior = buildHistory(12, 24000).map((m: any) => ({
           role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
           content: String(m.content ?? ''),
         }));
@@ -443,7 +561,16 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
         }
 
         if (parts.length === 1) {
-          const chained = await runChain(env as any, uid, [systemMsg, ...prior, { role: 'user' as const, content: textOnlyMessage }], { mode: chainMode, maxTokens: replyBudget, task });
+          const messagesForChain = [systemMsg, ...prior, { role: 'user' as const, content: textOnlyMessage }];
+          let chained = await runChain(env as any, uid, messagesForChain, { mode: chainMode, maxTokens: replyBudget, task });
+          // A thinking model can spend the whole budget before it writes anything. An empty answer is
+          // not an answer: one retry with room, and if that is empty too, say so instead of nothing.
+          if (chained.ok && !String(chained.reply || '').trim()) {
+            chained = await runChain(env as any, uid, messagesForChain, { mode: chainMode, maxTokens: Math.max(900, replyBudget * 2), task });
+          }
+          if (chained.ok && !String(chained.reply || '').trim()) {
+            return json({ reply: isArabic ? 'الموديل رجع فاضي المرة دي. جرّب تبعت تاني أو تسأل بطريقة تانية.' : 'The model came back empty that time. Send it again, or ask another way.', model: chained.model, provider: 'Sora', requestedProvider: 'Sora', latencyMs: Date.now() - start, empty: true });
+          }
           if (chained.ok) {
             const guarded = cutRepetition(chained.reply);
             return json({ reply: guarded.text, model: chained.model, provider: 'Sora', requestedProvider: 'Sora', latencyMs: chained.ms, chain: true, parts: 1, ...(guarded.cut ? { cutLoop: guarded.removed } : {}) });
@@ -505,6 +632,49 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
     }
 
 
+    // FreeModel, same deal: reachable by name, free models only, dormant without its secret.
+    if (String(modelPreference || '').toLowerCase() === 'freemodel') {
+      const fk = String((env as any).FREEMODEL_API_KEY || '').trim();
+      if (!fk) return json({ error: 'FreeModel is not configured yet.', provider: 'FreeModel', configured: false }, 503);
+      if (attachmentCtx.images.length > 0) return json({ error: 'FreeModel is text only here. Choose Google Gemini for a picture.', provider: 'FreeModel', configured: true }, 400);
+      const fm = await freemodelChatAny(
+        [
+          { role: 'system', content: buildSystemPrompt(personaForModel) },
+          ...buildHistory(12, 24000).map((m: any) => ({ role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', content: String(m.content || '').slice(0, 6000) })),
+          { role: 'user', content: textOnlyMessage.slice(0, 40000) },
+        ],
+        fk,
+        { maxTokens: replyBudget, timeoutMs: 45000 },
+      );
+      if (fm.ok) {
+        const guarded = cutRepetition(fm.reply);
+        return json({ reply: guarded.text, model: fm.model, provider: 'FreeModel', requestedProvider: 'FreeModel', latencyMs: Date.now() - start, sources: sourcePayload, ...modeFields });
+      }
+      return json({ reply: noEngineReply([`FreeModel: ${fm.error || 'failed'}`], ARABIC_RE.test(baseMessage || '')), model: 'none', provider: 'FreeModel', requestedProvider: 'FreeModel', degraded: true, upstreamStatus: fm.status, upstreamError: fm.error || null, latencyMs: Date.now() - start }, fm.spent ? 429 : 502);
+    }
+
+    // BazaarLink is last in the chain, so naming it explicitly is the only way to reach it first.
+    // Same free-model rule as the fallback: a spent quota is a refusal, never a paid request.
+    if (String(modelPreference || '').toLowerCase() === 'bazaarlink') {
+      const bk = String((env as any).BAZAARLINK_API_KEY || '').trim();
+      if (!bk) return json({ error: 'BazaarLink is not configured yet.', provider: 'BazaarLink', configured: false }, 503);
+      if (attachmentCtx.images.length > 0) return json({ error: 'BazaarLink cannot read images. Choose Google Gemini for a picture.', provider: 'BazaarLink', configured: true }, 400);
+      const picked = await bazaarChatAny(
+        [
+          { role: 'system', content: buildSystemPrompt(personaForModel) },
+          ...buildHistory(12, 24000).map((m: any) => ({ role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', content: String(m.content || '').slice(0, 6000) })),
+          { role: 'user', content: textOnlyMessage.slice(0, 40000) },
+        ],
+        bk,
+        { maxTokens: replyBudget, timeoutMs: 45000 },
+      );
+      if (picked.ok) {
+        const guarded = cutRepetition(picked.reply);
+        return json({ reply: guarded.text, model: picked.model, provider: 'BazaarLink', requestedProvider: 'BazaarLink', latencyMs: Date.now() - start, sources: sourcePayload, ...modeFields });
+      }
+      return json({ reply: noEngineReply([`BazaarLink: ${picked.error || 'failed'}${picked.spent ? ' (free quota spent)' : ''}`], ARABIC_RE.test(baseMessage || '')), model: 'none', provider: 'BazaarLink', requestedProvider: 'BazaarLink', degraded: true, upstreamStatus: picked.status, upstreamError: picked.error || null, latencyMs: Date.now() - start }, picked.spent ? 429 : 502);
+    }
+
     // Never silently swap engines: if the selected provider has no key, say so.
     if (!providerReady[preference]) {
       return json(
@@ -529,7 +699,7 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
       const ENGINE_TEXT_LIMIT = 40000;
       const clipped = textOnlyMessage.length > ENGINE_TEXT_LIMIT;
       const messages = [
-        { role: 'system', content: buildSystemPrompt(customPersona) },
+        { role: 'system', content: buildSystemPrompt(personaForModel) },
         ...buildHistory(6, 12000),
         { role: 'user', content: clipped ? textOnlyMessage.slice(0, ENGINE_TEXT_LIMIT) : textOnlyMessage },
       ];
@@ -561,7 +731,7 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
       groq: async () => {
         const msgs: GroqChatMessage[] = buildHistory(4, 2000);
         msgs.push({ role: 'user', content: textOnlyMessage });
-        const r = await queryGroqChat(msgs, k.groqKey, 25000, customPersona, replyBudget);
+        const r = await queryGroqChat(msgs, k.groqKey, 25000, customPersona, replyBudget, modelOrder);
         return { reply: r.reply, model: r.model, usage: r.usage };
       },
       agent: () => openAiStyle('Agent API', k.agentUrl, k.agentKey, k.agentModel, 30000),
@@ -589,7 +759,7 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
             method: 'POST',
             headers: { 'x-goog-api-key': k.geminiKey, 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              systemInstruction: { parts: [{ text: buildSystemPrompt(customPersona) }] },
+              systemInstruction: { parts: [{ text: buildSystemPrompt(personaForModel) }] },
               contents,
             }),
           },
@@ -632,10 +802,14 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
         return null;
       }
     };
-    // A text-only model must never answer about an image it cannot see: say plainly what failed instead.
-    const imageFailureReply = () =>
-      "I couldn't read this image because the image engines failed. " +
-      (imageErrors.length ? 'Details: ' + imageErrors.join(' | ') : 'No image-capable engine is configured.');
+    // A text-only model must never answer about an image it cannot see. He gets one plain line in the
+    // language he wrote in, and the engines' names and codes stay in the log.
+    const imageFailureReply = () => {
+      if (imageErrors.length) console.warn('[Nova] image read failed:', imageErrors.join(' | ').slice(0, 500));
+      return ARABIC_RE.test(baseMessage || messageWithFiles)
+        ? 'مقدرتش أقرا الصورة دي. جرّب صورة تانية، أو ابعت سؤالك في رسالة لوحده.'
+        : "I couldn't read this image. Try another picture, or send your question as its own message.";
+    };
 
     // ----- Streaming: send the reply as server-sent events, token by token -----
     if (wantsStream) {
@@ -650,7 +824,7 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
         if (p === 'groq') {
           const msgs: GroqChatMessage[] = buildHistory(4, 2000);
           msgs.push({ role: 'user', content: textOnlyMessage });
-          const s = await openGroqStream(msgs, k.groqKey, customPersona);
+          const s = await openGroqStream(msgs, k.groqKey, personaForModel);
           return { res: s.res, kind: 'openai', model: s.model };
         }
         if (p === 'agent' || p === 'pollinations') {
@@ -665,7 +839,9 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
               body: JSON.stringify({
                 model,
                 messages: [
-                  { role: 'system', content: buildSystemPrompt(customPersona) },
+                  // The free endpoints ignore the long persona and open with an introduction, so
+                  // they get the short one: answer first, same language, no "I'm Sora, here to help".
+                  { role: 'system', content: buildCompactSystemPrompt(personaForModel) },
                   ...buildHistory(6, 4000),
                   { role: 'user', content: textOnlyMessage },
                 ],
@@ -673,7 +849,9 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
                 stream: true,
               }),
             },
-            25000
+            // A chat reply that has not started in 12 seconds is not coming; the next provider
+            // answers instead of leaving him waiting half a minute for a generic line.
+            12000
           );
           if (!r.ok || !r.body) throw new Error(`${providerLabel[p]} stream returned HTTP ${r.status}`);
           return { res: r, kind: 'openai', model };
@@ -698,9 +876,9 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
           {
             method: 'POST',
             headers: { 'x-goog-api-key': k.geminiKey, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ systemInstruction: { parts: [{ text: buildSystemPrompt(customPersona) }] }, contents }),
+            body: JSON.stringify({ systemInstruction: { parts: [{ text: buildSystemPrompt(personaForModel) }] }, contents }),
           },
-          30000
+          15000
         );
         if (!r.ok || !r.body) {
           const errText = await r.text().catch(() => '');
@@ -761,11 +939,13 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
                 }
               }
               if (got) {
+                if (uid) void recordResult(env.DB, uid, p === 'gemini' ? 'gemini' : p, true);
                 await finish(looped ? 'cut-loop' : s.model, p);
                 return;
               }
             } catch (err: any) {
               console.warn(`[Nova] ${providerLabel[p]} stream failed:`, err?.name === 'AbortError' ? 'REQUEST_TIMEOUT' : err?.message);
+              if (uid) void recordResult(env.DB, uid, p === 'gemini' ? 'gemini' : p, false);
               if (hasImages) imageErrors.push(`${providerLabel[p]}: ` + (err?.name === 'AbortError' ? 'timed out' : String(err?.message || err).slice(0, 220)));
               if (got) {
                 // Part of the answer already reached the user: end it here instead of repeating it from another engine.
@@ -779,7 +959,7 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
             ? v.reply
             : hasImages
               ? imageFailureReply()
-              : noEngineReply(imageErrors);
+              : noEngineReply(imageErrors, ARABIC_RE.test(baseMessage || ''));
           await send({ delta: reply });
           await send({ done: true, model: 'none', provider: 'No engine available', degraded: true, requestedProvider: providerLabel[preference], latencyMs: Date.now() - start });
         } catch (err: any) {
@@ -832,9 +1012,62 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
       return json({ reply: imageFailureReply(), model: 'none', provider: providerLabel[preference], requestedProvider: providerLabel[preference], latencyMs: Date.now() - start });
     }
 
+    // FreeModel is tried before BazaarLink: BazaarLink's rate limiter refuses Cloudflare's Worker
+    // addresses, so it is kept behind the one that answers. Free models only, and a spent allowance
+    // comes back as 402 or 429 rather than a charge.
+    const fmKey = String((env as any).FREEMODEL_API_KEY || '').trim();
+    if (fmKey && !hasImages) {
+      const fm = await freemodelChatAny(
+        [{ role: 'system', content: buildSystemPrompt(personaForModel) },
+         ...buildHistory(12, 24000).map((m: any) => ({ role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', content: String(m.content || '').slice(0, 6000) })),
+         { role: 'user', content: textOnlyMessage.slice(0, 40000) }],
+        fmKey,
+        { maxTokens: replyBudget, timeoutMs: 40000 },
+      );
+      if (fm.ok) {
+        const guarded = cutRepetition(fm.reply);
+        return json({
+          reply: guarded.text,
+          model: fm.model,
+          provider: 'FreeModel',
+          requestedProvider: providerLabel[preference],
+          latencyMs: Date.now() - start,
+          sources: sourcePayload,
+        });
+      }
+      console.warn('[Nova] FreeModel failed:', fm.status, fm.error, fm.spent ? '(free allowance spent)' : '');
+      if (fm.spent) imageErrors.push('FreeModel: free allowance spent');
+    }
+
+    // BazaarLink is the last provider tried, after Google and Groq have both failed or run out. Its
+    // free models only, and a spent free quota comes back as 429 rather than a paid charge.
+    const bazaarKey = String((env as any).BAZAARLINK_API_KEY || '').trim();
+    if (bazaarKey && !hasImages) {
+      const bazaar = await bazaarChatAny(
+        [{ role: 'system', content: buildSystemPrompt(personaForModel) },
+         ...buildHistory(12, 24000).map((m: any) => ({ role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', content: String(m.content || '').slice(0, 6000) })),
+         { role: 'user', content: textOnlyMessage.slice(0, 40000) }],
+        bazaarKey,
+        { maxTokens: replyBudget, timeoutMs: 40000 },
+      );
+      if (bazaar.ok) {
+        const guarded = cutRepetition(bazaar.reply);
+        return json({
+          reply: guarded.text,
+          model: bazaar.model,
+          provider: 'BazaarLink',
+          requestedProvider: providerLabel[preference],
+          latencyMs: Date.now() - start,
+          sources: sourcePayload,
+        });
+      }
+      console.warn('[Nova] BazaarLink failed:', bazaar.status, bazaar.error, bazaar.spent ? '(free quota spent)' : '');
+      if (bazaar.spent) imageErrors.push('BazaarLink: free quota spent');
+    }
+
     // Last resort: say no engine answered, rather than answering from a canned script.
     return json({
-      reply: noEngineReply(imageErrors),
+      reply: noEngineReply(imageErrors, ARABIC_RE.test(baseMessage || '')),
       model: 'none',
       provider: 'No engine available',
       degraded: true,
@@ -850,7 +1083,8 @@ async function chat(req: Request, env: Env, uid?: string): Promise<Response> {
 // ---------- prompt expansion ----------
 // He types a short ask ("spider in a forest"); the model writes the detailed prompt the picture
 // needs, in the style his reference showed: subject, setting, light, lens, depth of field, detail, mood.
-const EXPAND_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+// The fp8-fast build does the same rewriting for about a sixth of the neurons of the plain 8B.
+const EXPAND_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
 const EXPAND_SYSTEM =
   'You turn a short image request into one detailed image-generation prompt. ' +
   'Write 45 to 70 words as a single paragraph. No preamble, no quotes, no lists, no markdown. ' +
@@ -893,6 +1127,7 @@ async function expandImagePrompt(env: Env, ask: string): Promise<string> {
     const raw = typeof out === 'string' ? out : out?.response || '';
     const text = String(raw).replace(/^["'\s]+|["'\s]+$/g, '').replace(/\s+/g, ' ').trim();
     if (text.length < 40) return fallback();
+    spendQuietly(env.DB, NEURON.expandCall);
     return text.slice(0, 900);
   } catch {
     return fallback();
@@ -900,6 +1135,13 @@ async function expandImagePrompt(env: Env, ask: string): Promise<string> {
 }
 
 // ---------- /api/image ----------
+function base64Bytes(data: string): ArrayBuffer {
+  const bin = atob(data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
 function toBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let bin = '';
@@ -1002,6 +1244,15 @@ async function image(req: Request, env: Env, uid?: string): Promise<Response> {
   const aspectRatio = typeof body.aspectRatio === 'string' && allowedRatios.has(body.aspectRatio) ? body.aspectRatio : '1:1';
   const requestedProvider = typeof body.provider === 'string' ? body.provider : '';
 
+  // A picture sent with the request turns this into an edit: it becomes the starting point instead
+  // of a blank canvas. Anything that is not a real, reasonably sized image is ignored rather than
+  // handed to the model.
+  const sourceRaw = body.sourceImage as { mimeType?: unknown; data?: unknown } | undefined;
+  const sourceMimeRaw = typeof sourceRaw?.mimeType === 'string' ? sourceRaw.mimeType.toLowerCase() : '';
+  const sourceData = typeof sourceRaw?.data === 'string' ? sourceRaw.data.replace(/^data:[^,]*,/, '').trim() : '';
+  const edit = !!sourceData && /^image\/(png|jpe?g|webp)$/.test(sourceMimeRaw) && sourceData.length <= 8 * 1024 * 1024;
+  const sourceImage = edit ? { mimeType: sourceMimeRaw === 'image/jpg' ? 'image/jpeg' : sourceMimeRaw, data: sourceData } : null;
+
   if (!ask) return json({ error: 'An image prompt is required.' }, 400);
   if (ask.length > 1500) return json({ error: 'Image prompt is too long (max 1500 characters).' }, 400);
 
@@ -1011,7 +1262,9 @@ async function image(req: Request, env: Env, uid?: string): Promise<Response> {
   // A long graphic brief is usually a whole design description pasted back at us ("turn the logo you
   // just described into an image"). Expanding it compacts it into one prompt instead of sending a page.
   const longBrief = ask.length > 220;
-  const rawExpanded = (isGraphic && !longBrief) || body.expand === false ? ask : await expandImagePrompt(env, ask);
+  // An edit is an instruction about his own picture, not a scene to invent: expanding it would swap
+  // his instruction for a description of something else.
+  const rawExpanded = edit || (isGraphic && !longBrief) || body.expand === false ? ask : await expandImagePrompt(env, ask);
   const guarded = await ensureEnglishPrompt(env, uid, rawExpanded);
   if (ARABIC_RE.test(guarded.prompt)) {
     return json(
@@ -1073,33 +1326,53 @@ async function image(req: Request, env: Env, uid?: string): Promise<Response> {
     return 'image/jpeg';
   };
 
-  // FLUX.2 [dev]: far more detail than flux-1-schnell, and it honours width/height, so the
-  // aspect-ratio choice finally reaches the model. Cloudflare takes multipart form data even
-  // for a prompt-only request, so the fields go in a FormData body.
-  const flux2Image = async () => {
-    const form = new FormData();
-    form.append('prompt', prompt);
-    form.append('width', String(w));
-    form.append('height', String(h));
-    form.append('steps', String(IMAGE_STEPS));
-    const formRequest = new Request('https://sora.internal/image', { method: 'POST', body: form });
-    const out: any = await env.AI!.run(IMAGE_MODEL, {
-      multipart: {
-        body: formRequest.body,
-        contentType: formRequest.headers.get('content-type') || 'multipart/form-data',
-      },
-    });
-    const data = cleanBase64(out?.image);
-    if (!data) throw Object.assign(new Error('empty'), { status: 502 });
+  // Klein 4B: the primary engine, and the only one here that can take his picture as the starting
+  // point. Cloudflare takes multipart form data even for a prompt-only request, so the fields go in
+  // a FormData body. It is billed per tile, so no step count is sent.
+  const kleinImage = async (source: { mimeType: string; data: string } | null) => {
+    const bytes = source ? base64Bytes(source.data) : null;
+    const makeForm = (field: string) => {
+      const form = new FormData();
+      form.append('prompt', prompt);
+      form.append('width', String(w));
+      form.append('height', String(h));
+      if (source && bytes) {
+        const ext = source.mimeType === 'image/png' ? 'png' : source.mimeType === 'image/webp' ? 'webp' : 'jpg';
+        form.append(field, new Blob([bytes], { type: source.mimeType }), `source.${ext}`);
+      }
+      return form;
+    };
+    const run = async (form: FormData) => {
+      const formRequest = new Request('https://sora.internal/image', { method: 'POST', body: form });
+      const out: any = await env.AI!.run(IMAGE_MODEL, {
+        multipart: {
+          body: formRequest.body,
+          contentType: formRequest.headers.get('content-type') || 'multipart/form-data',
+        },
+      });
+      const data = cleanBase64(out?.image);
+      if (!data) throw Object.assign(new Error('empty'), { status: 502 });
+      return data;
+    };
+    let data: string;
+    try {
+      data = await run(makeForm('input_image'));
+    } catch (err) {
+      // The name of the field that carries the source picture is the one part of this model's
+      // contract Cloudflare does not publish. The other name the same API uses is tried once.
+      if (!source) throw err;
+      data = await run(makeForm('image'));
+    }
     return { image: { mimeType: sniffMime(data), data }, model: IMAGE_MODEL };
   };
 
-  // Cheap square fallback inside the Worker, kept so images never hard-fail.
-  const workersAiImage = async () => {
-    const out: any = await env.AI!.run('@cf/black-forest-labs/flux-1-schnell', { prompt, steps: 4 });
+  // The cheap engine: one 1024x1024 picture costs about 43 neurons against Klein's 104, so it is the
+  // fallback when Klein refuses and the first choice once most of the day's allowance is gone.
+  const schnellImage = async () => {
+    const out: any = await env.AI!.run(IMAGE_MODEL_CHEAP, { prompt, width: w, height: h, steps: CHEAP_STEPS });
     const data = cleanBase64(out?.image);
     if (!data) throw Object.assign(new Error('empty'), { status: 502 });
-    return { image: { mimeType: sniffMime(data), data }, model: 'flux-1-schnell' };
+    return { image: { mimeType: sniffMime(data), data }, model: IMAGE_MODEL_CHEAP };
   };
 
   // AI Horde: volunteers' GPUs, genuinely free and usable with no account at all (the
@@ -1195,19 +1468,75 @@ async function image(req: Request, env: Env, uid?: string): Promise<Response> {
     return { ...result, image: drawn };
   };
 
-  const attempts: Array<{ label: string; run: () => Promise<{ image: { mimeType: string; data: string }; model: string }> }> = [];
-  if (env.AI) attempts.push({ label: 'flux-2', run: flux2Image });
-  attempts.push({ label: 'aihorde', run: aiHordeImage });
-  if (env.AI) attempts.push({ label: 'flux-1-schnell', run: workersAiImage });
-  if (k.isPol) for (const m of models) attempts.push({ label: m, run: () => pollinationsImage(m, false) });
-  for (const m of ['flux', 'turbo']) attempts.push({ label: m + '-keyless', run: () => pollinationsImage(m, true) });
+  // The day's free allowance decides the order, not a fixed list: the best engine first while the
+  // allowance is healthy, the cheap one first once most of it is gone, and only the engines that
+  // cost no neurons once it is spent. An edit has no substitute, so it never falls through to a
+  // plain generation that would ignore the picture he sent.
+  const budget: BudgetState = await readBudget(env.DB).catch(() => ({
+    used: 0,
+    limit: DAILY_NEURONS,
+    level: 'full' as const,
+    resetsInMs: msUntilReset(),
+  }));
+  const allowanceOf = (state: BudgetState) => ({
+    used: state.used,
+    limit: state.limit,
+    level: state.level,
+    resetsInMs: state.resetsInMs,
+  });
+
+  type Attempt = { label: string; run: () => Promise<{ image: { mimeType: string; data: string }; model: string }>; cost: number };
+  const attempts: Attempt[] = [];
+  let skippedForCost = false;
+  for (const engine of planAttempts({ edit, level: budget.level, ai: !!env.AI }) as Engine[]) {
+    if (engine === 'klein') {
+      const cost = kleinNeurons(w, h, edit);
+      if (!canAfford(budget, cost)) { skippedForCost = true; continue; }
+      attempts.push({ label: edit ? 'klein-edit' : 'klein', run: () => kleinImage(sourceImage), cost });
+    } else if (engine === 'schnell') {
+      const cost = schnellNeurons(w, h, CHEAP_STEPS);
+      if (!canAfford(budget, cost)) { skippedForCost = true; continue; }
+      attempts.push({ label: 'schnell', run: schnellImage, cost });
+    } else if (engine === 'horde') {
+      attempts.push({ label: 'aihorde', run: aiHordeImage, cost: 0 });
+    } else if (engine === 'pollinations') {
+      if (k.isPol) for (const m of models) attempts.push({ label: m, run: () => pollinationsImage(m, false), cost: 0 });
+    } else {
+      for (const m of ['flux', 'turbo']) attempts.push({ label: m + '-keyless', run: () => pollinationsImage(m, true), cost: 0 });
+    }
+  }
+
+  const budgetNow = () => readBudget(env.DB).catch(() => budget);
+  if (!attempts.length) {
+    const state = await budgetNow();
+    if (state.level === 'spent') {
+      return json({ error: allowanceMessage(arabicBrief, state.resetsInMs), code: 'ALLOWANCE_SPENT', allowance: allowanceOf(state) }, 429);
+    }
+    if (edit) return json({ error: editUnavailable(arabicBrief), code: 'EDIT_UNAVAILABLE', allowance: allowanceOf(state) }, 503);
+    return json({ error: allowanceMessage(arabicBrief, state.resetsInMs), code: 'ALLOWANCE_SPENT', allowance: allowanceOf(state) }, 429);
+  }
+
   let lastStatus = 0;
   let timedOut = false;
   for (const a of attempts) {
     for (let retry = 0; retry < 2; retry++) {
       try {
         const result = await withText(await a.run());
-        return json({ ...result, model: 'prism', provider: 'Sora', prompt: expandedPrompt, ask, translated: guarded.translated, arText: arText || null, latencyMs: Date.now() - t0 });
+        // Counted only after the call worked: a refused request costs nothing.
+        if (a.cost > 0) await spend(env.DB, a.cost, true).catch(() => {});
+        const after = await budgetNow();
+        return json({
+          ...result,
+          model: 'prism',
+          provider: 'Sora',
+          prompt: expandedPrompt,
+          ask,
+          translated: guarded.translated,
+          arText: arText || null,
+          latencyMs: Date.now() - t0,
+          edited: edit || undefined,
+          allowance: allowanceOf(after),
+        });
       } catch (err: any) {
         console.warn('[Nova] image attempt failed', a.label, err?.name, err?.message);
         if (err?.name === 'AbortError') { timedOut = true; break; }
@@ -1221,54 +1550,74 @@ async function image(req: Request, env: Env, uid?: string): Promise<Response> {
       }
     }
   }
+  // Every engine failed, and at least one was skipped because the day's neurons ran out: say that,
+  // with the time it comes back, instead of a generic failure.
+  if (skippedForCost) {
+    const state = await budgetNow();
+    if (state.level === 'spent') {
+      return json({ error: allowanceMessage(arabicBrief, state.resetsInMs), code: 'ALLOWANCE_SPENT', allowance: allowanceOf(state) }, 429);
+    }
+  }
   if (timedOut && !lastStatus) return json({ error: 'Image generation timed out. Try again.' }, 504);
   if (lastStatus === 429) return json({ error: 'Image generation is busy right now. Try again in a minute.' }, 429);
-  return json({ error: 'Image generation is unavailable right now.' }, 502);
+  return json({ error: edit ? editUnavailable(arabicBrief) : 'Image generation is unavailable right now.' }, edit ? 503 : 502);
 }
 
 // ---------- /api/video ----------
-// Short videos are rendered by an external engine from the prompt text (async create + poll).
-// Error text stays generic: no vendor or secret names in responses; details only in server logs.
+// Short clips are rendered by an external engine from the prompt text: create answers with a project
+// id at once, and the client asks /api/video/status for one poll per call. Responses stay generic:
+// no vendor or secret names, details only in the server log. The rules live in worker/video.ts.
 const VIDEO_ENGINE_BASE = 'https://apihub.agnes-ai.com';
-const VIDEO_MODEL = 'agnes-video-2.5-flash';
-const VIDEO_SECONDS = '8'; // engine allows "4"-"12"; keep clips short
 
-async function videoCreate(req: Request, env: Env): Promise<Response> {
+async function videoCreate(req: Request, env: Env, uid: string): Promise<Response> {
   const body = await readJson(req);
   const k = keys(env);
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-  if (!prompt) return json({ error: 'A video prompt is required.' }, 400);
-  if (prompt.length > 1000) return json({ error: 'Video prompt is too long (max 1000 characters).' }, 400);
-  if (!k.isAgnes) return json({ error: 'Video generation is unavailable right now.' }, 503);
+  const raw = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!raw) return json({ error: 'A video prompt is required.' }, 400);
+  if (raw.length > 1000) return json({ error: 'Video prompt is too long (max 1000 characters).' }, 400);
+  if (!k.isAgnes) return json({ error: VIDEO_UNAVAILABLE, code: 'unavailable' }, 503);
+  // The engine reads English only; an Arabic brief is translated first, and kept as written if that
+  // fails. The history keeps the person's own words.
+  const english = await ensureEnglishPrompt(env, uid, raw);
   try {
     const r = await fetchWithTimeout(`${VIDEO_ENGINE_BASE}/v1/videos`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${k.agnesKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: VIDEO_MODEL, prompt, mode: 'text', seconds: VIDEO_SECONDS, size: '720P', aspect_ratio: '16:9', n: 1 }),
+      body: JSON.stringify({
+        model: VIDEO_MODEL,
+        prompt: english.prompt,
+        mode: 'text',
+        seconds: String(VIDEO_SECONDS),
+        size: VIDEO_SIZE,
+        aspect_ratio: VIDEO_ASPECT,
+      }),
     }, 20000);
     if (!r.ok) {
       const errText = await r.text().catch(() => '');
       console.warn('[Nova] video provider HTTP', r.status, errText.slice(0, 160));
-      if (r.status === 429) return json({ error: 'Video generation is busy right now. Try again in a minute.' }, 429);
-      return json({ error: 'Video generation is unavailable right now.' }, 502);
+      const fail = videoCreateFailure(r.status, errText);
+      return json({ error: fail.error, code: fail.code }, fail.status);
     }
     const data = (await r.json().catch(() => null)) as any;
     const project = typeof data?.video_id === 'string' ? data.video_id : typeof data?.id === 'string' ? data.id : '';
-    if (!project) return json({ error: 'Video generation is unavailable right now.' }, 502);
-    // Rendering runs async on the engine; the client polls /api/video/status with this id.
-    return json({ project, provider: 'Sora', model: 'prism' });
+    if (!project) return json({ error: VIDEO_UNAVAILABLE, code: 'unavailable' }, 502);
+    // The row is written now, so a clip still reaches the history when the tab is closed mid-render.
+    await videoPending(env.DB, uid, project, raw, VIDEO_SECONDS);
+    // Counted now, because this attempt actually became a render.
+    await hitLimit(env.DB, uid, 'video-day', DAILY_VIDEO, 86_400_000);
+    return json({ project, seconds: VIDEO_SECONDS, provider: 'Sora', model: 'prism' });
   } catch (err: any) {
-    if (err?.name === 'AbortError') return json({ error: 'Video generation timed out. Try again.' }, 504);
+    if (err?.name === 'AbortError') return json({ error: 'Video generation timed out. Try again.', code: 'timeout' }, 504);
     console.warn('[Nova] video create failed', String(err).slice(0, 160));
-    return json({ error: 'Video generation is unavailable right now.' }, 502);
+    return json({ error: VIDEO_UNAVAILABLE, code: 'unavailable' }, 502);
   }
 }
 
-async function videoStatus(req: Request, env: Env, url: URL): Promise<Response> {
+async function videoStatus(req: Request, env: Env, url: URL, uid: string): Promise<Response> {
   const k = keys(env);
   const project = (url.searchParams.get('project') || '').trim();
-  if (!/^[A-Za-z0-9_-]{8,64}$/.test(project)) return json({ error: 'A valid project id is required.' }, 400);
-  if (!k.isAgnes) return json({ error: 'Video generation is unavailable right now.' }, 503);
+  if (!/^[A-Za-z0-9_-]{6,80}$/.test(project)) return json({ error: 'A valid project id is required.' }, 400);
+  if (!k.isAgnes) return json({ error: VIDEO_UNAVAILABLE, code: 'unavailable' }, 503);
   try {
     const r = await fetchWithTimeout(`${VIDEO_ENGINE_BASE}/agnesapi?video_id=${encodeURIComponent(project)}&model_name=${VIDEO_MODEL}`, {
       headers: { Authorization: `Bearer ${k.agnesKey}` },
@@ -1276,21 +1625,190 @@ async function videoStatus(req: Request, env: Env, url: URL): Promise<Response> 
     if (!r.ok) {
       const errText = await r.text().catch(() => '');
       console.warn('[Nova] video status HTTP', r.status, errText.slice(0, 160));
-      return json({ error: 'Video generation is unavailable right now.' }, 502);
+      const fail = videoStatusFailure(r.status, errText);
+      if (!fail) return json({ status: 'running' });
+      return json({ error: fail.error, code: fail.code }, fail.status);
     }
     const data = (await r.json().catch(() => null)) as any;
     const status = typeof data?.status === 'string' ? data.status : 'running';
     if (status === 'completed' && typeof data?.url === 'string' && data.url.startsWith('https://')) {
-      return json({ status: 'done', video: { url: data.url }, provider: 'Sora', model: 'prism' });
+      await videoFinish(env.DB, uid, project, data.url);
+      // The clip plays from this origin, so the player can seek and the download button can save it.
+      return json({ status: 'done', video: { url: `/api/videos/${encodeURIComponent(project)}/file` }, provider: 'Sora', model: 'prism' });
     }
     if (status === 'failed') {
       console.warn('[Nova] video render failed', typeof data?.error === 'string' ? data.error.slice(0, 160) : '');
-      return json({ status: 'error', error: 'Video generation failed. Try again.' });
+      await videoFail(env.DB, uid, project);
+      return json({ status: 'error', error: VIDEO_FAILED, code: 'failed' });
     }
     return json({ status: 'running' });
   } catch (err: any) {
-    if (err?.name === 'AbortError') return json({ error: 'Video status check timed out. Try again.' }, 504);
-    return json({ error: 'Video generation is unavailable right now.' }, 502);
+    if (err?.name === 'AbortError') return json({ status: 'running' });
+    return json({ error: VIDEO_UNAVAILABLE, code: 'unavailable' }, 502);
+  }
+}
+
+// ---------- /api/speech ----------
+// Speech out and speech in on the Groq key this deployment already holds: Orpheus reads a reply aloud
+// (Arabic voice for Arabic text, English voice otherwise) and Whisper turns a recording into text.
+// Nothing here names the vendor in a response; details stay in the server log.
+const SPEECH_BASE = 'https://api.groq.com/openai/v1';
+
+async function speechTts(req: Request, env: Env, uid: string): Promise<Response> {
+  const body = await readJson(req);
+  const k = keys(env);
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) return json({ error: 'Nothing to read out.' }, 400);
+  if (text.length > SPEECH_MAX_CHARS) return json({ error: 'That is too long to read out. Keep it shorter.', code: 'too_long' }, 413);
+  if (!k.isGroq) return json({ error: SPEECH_NO_KEY, code: 'unavailable' }, 503);
+  const payload = ttsBody(text);
+  try {
+    const r = await fetchWithTimeout(`${SPEECH_BASE}/audio/speech`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${k.groqKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, 30000);
+    if (!r.ok) {
+      const errText = await r.text().catch(() => '');
+      console.warn('[Nova] speech out HTTP', r.status, errText.slice(0, 160));
+      const fail = speechFailure(r.status, errText);
+      return json({ error: fail.error, code: fail.code }, fail.status);
+    }
+    const audio = await r.arrayBuffer();
+    if (!audio.byteLength) return json({ error: 'The voice returned nothing. Try again.', code: 'unavailable' }, 502);
+    return new Response(audio, {
+      headers: {
+        'Content-Type': 'audio/wav',
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Speech-Lang': payload.model === SPEECH_TTS_MODEL_AR ? 'ar' : 'en',
+      },
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return json({ error: 'The voice took too long. Try again.', code: 'unavailable' }, 504);
+    console.warn('[Nova] speech out failed', String(err).slice(0, 160));
+    return json({ error: speechFailure(502).error, code: 'unavailable' }, 502);
+  }
+}
+
+async function speechStt(req: Request, env: Env): Promise<Response> {
+  const k = keys(env);
+  if (!k.isGroq) return json({ error: SPEECH_NO_KEY, code: 'unavailable' }, 503);
+  const buf = await req.arrayBuffer().catch(() => null);
+  if (!buf || !buf.byteLength) return json({ error: 'No recording was sent.' }, 400);
+  if (buf.byteLength > SPEECH_MAX_AUDIO_BYTES) return json({ error: 'That recording is too large.', code: 'too_long' }, 413);
+  const type = (req.headers.get('Content-Type') || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const form = new FormData();
+  form.append('file', new File([buf], clipName(type), { type }));
+  form.append('model', SPEECH_STT_MODEL);
+  form.append('response_format', 'json');
+  try {
+    const r = await fetchWithTimeout(`${SPEECH_BASE}/audio/transcriptions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${k.groqKey}` },
+      body: form,
+    }, 60000);
+    if (!r.ok) {
+      const errText = await r.text().catch(() => '');
+      console.warn('[Nova] speech in HTTP', r.status, errText.slice(0, 160));
+      const fail = speechFailure(r.status, errText);
+      return json({ error: fail.error, code: fail.code }, fail.status);
+    }
+    const data = (await r.json().catch(() => null)) as any;
+    const text = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!text) return json({ error: 'I could not make out any words in that recording.', code: 'empty' }, 422);
+    return json({ text });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return json({ error: 'That recording took too long to read.', code: 'unavailable' }, 504);
+    console.warn('[Nova] speech in failed', String(err).slice(0, 160));
+    return json({ error: speechFailure(502).error, code: 'unavailable' }, 502);
+  }
+}
+
+
+// ---------- /api/photo ----------
+// One edit, one transformation. The picture goes up as an authenticated asset, so no plain link
+// reaches it, and the edited version is pulled back with the key and secret and handed to the app
+// as bytes. The upload is destroyed straight after, so the account holds nothing.
+async function photoEdit(req: Request, env: Env, uid: string): Promise<Response> {
+  const k = photoKeys(env as unknown as Record<string, unknown>);
+  if (!k.ready) return json({ error: PHOTO_NOT_ON, code: 'off' }, 503);
+  const body = await readJson(req);
+  const op = typeof body.op === 'string' ? body.op : '';
+  const data = typeof body.data === 'string' ? body.data : '';
+  const transformation = transformationFor(op, { width: body.width, height: body.height });
+  if (!transformation) return json({ error: PHOTO_UNAVAILABLE, code: 'bad_op' }, 400);
+  const bytes = photoByteSize(data);
+  if (!bytes) return json({ error: PHOTO_NOT_A_PICTURE }, 400);
+  if (bytes > PHOTO_MAX_BYTES) return json({ error: PHOTO_TOO_BIG, code: 'too_big' }, 413);
+
+  const mime = mimeOf(data);
+  // Always come back as PNG: removing a background produces transparency, and a JPEG would
+  // flatten it onto white. The edited picture is stored as a PNG in his own pictures.
+  const format = 'png';
+  const publicId = photoPublicId(uid, Date.now());
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const params = { timestamp, type: 'authenticated', public_id: publicId };
+
+  try {
+    const signature = await signParams(params, k.secret);
+    const form = new FormData();
+    form.append('file', 'data:' + mime + ';base64,' + base64Payload(data));
+    form.append('api_key', k.key);
+    form.append('signature', signature);
+    form.append('timestamp', timestamp);
+    form.append('type', 'authenticated');
+    form.append('public_id', publicId);
+
+    const up = await fetchWithTimeout(uploadEndpoint(k.cloud), { method: 'POST', body: form }, 60000);
+    if (!up.ok) {
+      const errText = await up.text().catch(() => '');
+      console.warn('[Nova] photo upload HTTP', up.status, errText.slice(0, 160));
+      return json({ error: PHOTO_UNAVAILABLE, code: 'unavailable' }, 502);
+    }
+
+    const down = await fetchWithTimeout(
+      downloadEndpoint(k.cloud, publicId, format, transformation),
+      { headers: { Authorization: basicAuth(k.key, k.secret) } },
+      60000
+    );
+    if (!down.ok) {
+      const errText = await down.text().catch(() => '');
+      console.warn('[Nova] photo edit HTTP', down.status, errText.slice(0, 160));
+      return json({ error: PHOTO_UNAVAILABLE, code: 'unavailable' }, 502);
+    }
+    const edited = await down.arrayBuffer();
+    if (!edited.byteLength) return json({ error: PHOTO_UNAVAILABLE, code: 'unavailable' }, 502);
+
+    // The original is not needed once the edit is done: destroy it so nothing sits in the account.
+    void (async () => {
+      try {
+        const destroyTs = String(Math.floor(Date.now() / 1000));
+        const destroyParams = { timestamp: destroyTs, type: 'authenticated', public_id: publicId };
+        const destroySig = await signParams(destroyParams, k.secret);
+        const destroyForm = new FormData();
+        destroyForm.append('api_key', k.key);
+        destroyForm.append('signature', destroySig);
+        destroyForm.append('timestamp', destroyTs);
+        destroyForm.append('type', 'authenticated');
+        destroyForm.append('public_id', publicId);
+        await fetchWithTimeout('https://api.cloudinary.com/v1_1/' + k.cloud + '/image/destroy', { method: 'POST', body: destroyForm }, 20000);
+      } catch (err) {
+        console.warn('[Nova] photo cleanup failed', String(err).slice(0, 120));
+      }
+    })();
+
+    return new Response(edited, {
+      headers: {
+        'Content-Type': down.headers.get('Content-Type') || 'image/png',
+        'Cache-Control': 'no-store',
+        'X-Photo-Counts': String(countsFor(op)),
+      },
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return json({ error: PHOTO_UNAVAILABLE, code: 'unavailable' }, 504);
+    console.warn('[Nova] photo edit failed', String(err).slice(0, 160));
+    return json({ error: PHOTO_UNAVAILABLE, code: 'unavailable' }, 502);
   }
 }
 
@@ -1627,11 +2145,11 @@ export default {
     if (seo) return seo;
 
     // PWA: web manifest, install icons and the service worker.
-    const pwa = pwaRoute(pathname);
+    const pwa = await pwaRoute(pathname, env.ASSETS);
     if (pwa) return pwa;
-    if (pathname === '/logout') return handleLogout();
+    if (pathname === '/logout') return await handleLogout(req, secret, env.DB);
     if (pathname === '/forgot' || pathname === '/reset') {
-      return handleReset(req);
+      return handleReset(req, env);
     }
     if (pathname === '/login' || pathname === '/signup') {
       if (req.method === 'POST') {
@@ -1639,13 +2157,15 @@ export default {
       }
       return handleAuthPage(req);
     }
-    if (pathname === '/owner' && req.method === 'POST') return handleOwner(req, secret, ip);
+    if (pathname === '/owner' && req.method === 'POST') return handleOwner(req, secret, ip, env.DB);
 
     configureFirebase(env.FIREBASE_API_KEY, env.FIREBASE_PROJECT_ID);
 
     // Make sure the D1 schema exists before any account lookup (memoised per isolate).
     try {
       await ensureSchema(env.DB);
+      // Adds session_epoch to databases created before revocation existed (once per isolate).
+      await ensureSessionEpoch(env.DB);
     } catch {
       // A schema hiccup must not take the static assets down.
     }
@@ -1657,7 +2177,7 @@ export default {
     if (pathname === '/api/session' && req.method === 'POST') {
       if (limited('session', ip, 30, 60_000)) return tooMany();
       const body = (await req.json().catch(() => null)) as { idToken?: string; next?: unknown } | null;
-      const fbUser = body?.idToken ? await verifyIdToken(String(body.idToken), env.FIREBASE_PROJECT_ID || 'ultra-matter-blvvl') : null;
+      const fbUser = body?.idToken ? await verifyIdToken(String(body.idToken), env.FIREBASE_PROJECT_ID || 'your-firebase-project') : null;
       if (!fbUser) return json({ error: 'Sign in again: the Firebase token was not accepted.' }, 401);
       // Owners come from configuration only, the same rule as worker/admin.ts.
       const owners = (env.OWNER_EMAILS || '')
@@ -1669,17 +2189,28 @@ export default {
       if (acct.suspended) return json({ error: 'Account suspended.' }, 403);
       const target = typeof body?.next === 'string' && body.next.startsWith('/') && !body.next.startsWith('//') ? body.next : '/';
       return json({ ok: true, redirect: target }, 200, {
-        'Set-Cookie': await sessionCookie(secret, fbUser.uid, isOwner || acct.is_admin === 1, isOwner),
+        'Set-Cookie': await sessionCookieFor(env.DB, secret, fbUser.uid, isOwner || acct.is_admin === 1, isOwner),
       });
     }
 
     let session = await readSession(req, secret);
+    // A valid signature is not enough: the cookie must still match the account epoch and must not be
+    // one that was logged out. This single check covers every authenticated request.
+    if (session && !(await sessionUsable(env.DB, session))) session = null;
+    // Ownership is decided here, from the account id the signed session already carries, so it is
+    // correct on the very next request without anyone signing in again, and no request field can set it.
+    if (session) session.owner = await isOwnerAccount(env.DB, session.uid, env as any);
     let guestId: string | null = null;
     let guestCookie: string | null = null;
 
     // The header asks this on load so a signed-in owner never sees the guest buttons.
     if (pathname === '/api/session' && req.method === 'GET' && session) {
       return json({ authenticated: true, owner: session.owner === true, admin: session.admin === true, limits: GUEST_LIMITS });
+    }
+    // What this session is: its own account id and its own role, nothing about anyone else. The app
+    // uses it for the badge, and it is the only place the server tells a caller its own id.
+    if (pathname === '/api/me' && req.method === 'GET' && session) {
+      return json({ ok: true, uid: session.uid, role: session.owner ? 'owner' : roleOf(session.uid, session.admin === true, env as any) });
     }
 
     // The Android APK download is for signed-in accounts only; guests are sent to sign in.
@@ -1823,6 +2354,44 @@ export default {
         const labs = await handleLabsApi(req, env, session, url);
         if (labs) return labs;
       }
+      // PDF Intelligence: the file stays on the device; only page text arrives here.
+      if (pathname.startsWith('/api/coder')) {
+        const coder = await handleCoderApi(req, env as any, session, url);
+        if (coder) return coder;
+      }
+      // '/api/coder' starts with '/api/code': the coder route is matched first on purpose.
+      if (pathname.startsWith('/api/code')) {
+        const code = await handleCodingApi(req, env, session, url);
+        if (code) return code;
+      }
+      if (pathname.startsWith('/api/research')) {
+        const research = await handleResearchApi(req, env, session, url);
+        if (research) return research;
+      }
+      if (pathname.startsWith('/api/cyber')) {
+        const cyber = await handleCyberApi(req, env as any, session, url);
+        if (cyber) return cyber;
+      }
+      if (pathname.startsWith('/api/deck')) {
+        const deck = await handleDeckApi(req, env as any, session, url);
+        if (deck) return deck;
+      }
+      if (pathname.startsWith('/api/design')) {
+        const design = await handleDesignApi(req, env, session, url);
+        if (design) return design;
+      }
+      if (pathname.startsWith('/api/agents')) {
+        const agents = await handleAgentsApi(req, env, session, url);
+        if (agents) return agents;
+      }
+      if (pathname.startsWith('/api/memory')) {
+        const mem = await handleMemoryApi(req, env, session, url);
+        if (mem) return mem;
+      }
+      if (pathname.startsWith('/api/pdf/')) {
+        const pdf = await handlePdfApi(req, env, session, url);
+        if (pdf) return pdf;
+      }
       if (pathname.startsWith('/api/connections')) {
         const conn = await handleConnectionsApi(req, env, session, url);
         if (conn) return conn;
@@ -1840,14 +2409,23 @@ export default {
       if (pathname === '/api/chat' && req.method === 'POST') {
         if (limited('chat', ip, 60, 60_000)) return tooMany();
         await ensureSchema(env.DB);
-        if (await hitLimit(env.DB, session.uid, 'chat', 30)) return tooMany();
+        const staffRole = session.owner ? 'owner' : roleOf(session.uid, session.admin === true, env as any);
+        const owner = staffRole === 'owner';
+        // The owner is not throttled per account and has no daily ceiling: the limits exist to keep
+        // one shared key usable, and he is the one paying for it. Admins he promotes get more room
+        // than an ordinary account, not the owner's unlimited access.
+        const perMinute = owner ? 0 : staffRole === 'admin' ? ADMIN_PER_MINUTE : 30;
+        if (perMinute > 0 && (await hitLimit(env.DB, session.uid, 'chat', perMinute))) return tooMany();
         if (guestId) {
           const used = await consumeGuestMessage(env.DB, guestId);
           if (!used.ok) return json({ error: 'The guest trial is over. Sign in to keep chatting.', code: 'GUEST_EXPIRED' }, 401);
         }
-        const quota = await checkQuota(env.DB, session, 'chat', DAILY_CHAT);
-        if (!quota.ok) return json({ error: quota.message }, 429);
-        return chat(req, env, session.uid);
+        if (!owner) {
+          const ceiling = staffRole === 'admin' ? DAILY_CHAT * ADMIN_DAILY_CHAT_MULTIPLIER : DAILY_CHAT;
+          const quota = await checkQuota(env.DB, session, 'chat', ceiling);
+          if (!quota.ok) return json({ error: quota.message }, 429);
+        }
+        return chat(req, env, session.uid, staffRole);
       }
       if (pathname === '/api/image' && req.method === 'POST') {
         if (limited('image', ip, 10, 60_000)) return tooMany();
@@ -1861,12 +2439,40 @@ export default {
         if (limited('video', ip, 5, 60_000)) return tooMany();
         await ensureSchema(env.DB);
         if (await hitLimit(env.DB, session.uid, 'video', 3)) return tooMany();
-        if (await hitLimit(env.DB, session.uid, 'video-day', DAILY_VIDEO, 86_400_000)) return tooMany();
-        return videoCreate(req, env);
+        // The day's allowance is counted when a render actually starts, not on every attempt: a busy
+        // engine must not eat his whole day of videos.
+        if ((await limitUsed(env.DB, session.uid, 'video-day', 86_400_000)) >= DAILY_VIDEO) {
+          return json({ error: VIDEO_DAY_LIMIT, code: 'daily' }, 429);
+        }
+        return videoCreate(req, env, session.uid);
       }
       if (pathname === '/api/video/status' && req.method === 'GET') {
         if (limited('video-status', ip, 40, 60_000)) return tooMany();
-        return videoStatus(req, env, url);
+        return videoStatus(req, env, url, session.uid);
+      }
+      if (pathname === '/api/speech/tts' && req.method === 'POST') {
+        if (limited('tts', ip, 10, 60_000)) return tooMany();
+        await ensureSchema(env.DB);
+        if (await hitLimit(env.DB, session.uid, 'tts-day', SPEECH_CALLS_PER_DAY, 86_400_000)) {
+          return json({ error: SPEECH_DAY_LIMIT, code: 'daily' }, 429);
+        }
+        return speechTts(req, env, session.uid);
+      }
+      if (pathname === '/api/photo/edit' && req.method === 'POST') {
+        if (limited('photo', ip, 8, 60_000)) return tooMany();
+        await ensureSchema(env.DB);
+        if (await hitLimit(env.DB, session.uid, 'photo-day', PHOTO_EDITS_PER_DAY, 86_400_000)) {
+          return json({ error: PHOTO_DAY_LIMIT, code: 'daily' }, 429);
+        }
+        return photoEdit(req, env, session.uid);
+      }
+      if (pathname === '/api/speech/stt' && req.method === 'POST') {
+        if (limited('stt', ip, 6, 60_000)) return tooMany();
+        await ensureSchema(env.DB);
+        if (await hitLimit(env.DB, session.uid, 'stt-day', SPEECH_CALLS_PER_DAY, 86_400_000)) {
+          return json({ error: SPEECH_DAY_LIMIT, code: 'daily' }, 429);
+        }
+        return speechStt(req, env);
       }
       if (pathname === '/api/chats' && req.method === 'GET') {
         await ensureSchema(env.DB);
@@ -1881,7 +2487,10 @@ export default {
           | null;
         if (!body?.id || typeof body.id !== 'string') return json({ error: 'Chat id is required.' }, 400);
         const msgs = Array.isArray(body.messages) ? body.messages.slice(-100) : [];
-        await saveChat(env.DB, session.uid, { id: body.id.slice(0, 120), title: body.title, createdAt: body.createdAt, updatedAt: body.updatedAt }, msgs);
+        const saved = await saveChat(env.DB, session.uid, { id: body.id.slice(0, 120), title: body.title, createdAt: body.createdAt, updatedAt: body.updatedAt }, msgs);
+        // Refused because the account deleted this conversation: say so, so the client drops its copy
+        // instead of showing a chat that no longer exists anywhere.
+        if (!saved) return json({ ok: true, deleted: true });
         return json({ ok: true });
       }
       if (pathname.startsWith('/api/chats/') && req.method === 'GET') {
@@ -1894,8 +2503,33 @@ export default {
       if (pathname.startsWith('/api/chats/') && req.method === 'DELETE') {
         await ensureSchema(env.DB);
         const id = decodeURIComponent(pathname.slice('/api/chats/'.length)).slice(0, 120);
-        await deleteChat(env.DB, session.uid, id);
-        return json({ ok: true });
+        // Answers 404 when nothing was removed: "not yours" and "already gone" are not successes.
+        return await deleteChatResponse(env.DB, session.uid, id);
+      }
+      // Before opening a link: what it is, and every reason to be careful. Never a verdict of "safe".
+      if (pathname === '/api/link-check' && req.method === 'POST') {
+        if (limited('link-check', ip, 8, 60_000)) return tooMany();
+        const body = await readJson(req);
+        const link = typeof body.url === 'string' ? body.url.trim().slice(0, 2000) : '';
+        if (!link) return json({ error: 'A link is required.' }, 400);
+        const lang = langOf(req) === 'ar' ? 'ar' : 'en';
+        const base = await checkLink(link, lang);
+        // The link itself, read before anything is fetched: the reasons are put in front of the page
+        // findings so the shape of the address is never hidden by a page that loaded fine.
+        const analysis = analyzeUrl(link, [], lang);
+        const levelLabel = (level: string) =>
+          lang === 'ar'
+            ? level === 'high' ? 'خطر' : level === 'medium' ? 'تحذير' : 'ملاحظة'
+            : level === 'high' ? 'Risk' : level === 'medium' ? 'Warning' : 'Note';
+        // Worst first: the top line a person reads should be the serious finding, not whichever
+        // check happened to run first.
+        const rank = { high: 0, medium: 1, low: 2 } as Record<string, number>;
+        const orderedFlags = [...analysis.flags].sort((a, b) => (rank[a.level] ?? 3) - (rank[b.level] ?? 3));
+        const reasons = [
+          ...orderedFlags.map((f) => ({ code: f.id, label: levelLabel(f.level), detail: f.message })),
+          ...((base as any).reasons || []),
+        ];
+        return json({ ...(base as any), reasons, urlAnalysis: analysis });
       }
       if (pathname === '/api/site-check' && req.method === 'POST') {
         return limited('site-check', ip, 6, 60_000) ? tooMany() : siteCheck(req);

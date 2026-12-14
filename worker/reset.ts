@@ -3,6 +3,7 @@
 // blank screen: every state is a rendered panel (form, loading, sent, error).
 
 import { FB, langOf, type Lang } from './auth.ts';
+import { bumpSessionEpochByEmail, type D1Db } from './db.ts';
 
 const STR = {
   en: {
@@ -159,7 +160,7 @@ ${opts.links ? `<div class="links">${opts.links}</div>` : ''}
   });
 }
 
-async function firebase(endpoint: string, body: Record<string, unknown>): Promise<{ ok: boolean; code: string }> {
+async function firebase(endpoint: string, body: Record<string, unknown>): Promise<{ ok: boolean; code: string; email?: string }> {
   if (!FB.apiKey) return { ok: false, code: 'NOT_CONFIGURED' };
   try {
     const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:${endpoint}?key=${encodeURIComponent(FB.apiKey)}`, {
@@ -167,12 +168,37 @@ async function firebase(endpoint: string, body: Record<string, unknown>): Promis
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (res.ok) return { ok: true, code: '' };
+    if (res.ok) {
+      // The reset response carries the account email, which is how the session epoch finds the row.
+      const data = (await res.json().catch(() => ({}))) as { email?: string };
+      return { ok: true, code: '', email: typeof data?.email === 'string' ? data.email : '' };
+    }
     const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
     const msg = String(data?.error?.message || 'UNKNOWN');
     return { ok: false, code: msg.split(' ')[0] || 'UNKNOWN' };
   } catch {
     return { ok: false, code: 'NETWORK' };
+  }
+}
+
+/**
+ * Asks Firebase which account a reset code belongs to. This is the fallback for revoking sessions
+ * when the reset response does not carry the email: the same endpoint with only the code returns
+ * the account and changes nothing. Failures are ignored; the reset itself reports the real error.
+ */
+async function verifyCodeEmail(code: string): Promise<string> {
+  if (!FB.apiKey) return '';
+  try {
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:resetPassword?key=${encodeURIComponent(FB.apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ oobCode: code }),
+    });
+    if (!res.ok) return '';
+    const data = (await res.json().catch(() => ({}))) as { email?: string };
+    return typeof data?.email === 'string' ? data.email : '';
+  } catch {
+    return '';
   }
 }
 
@@ -186,7 +212,7 @@ function passwordField(lang: Lang): string {
   return `<div class="field"><label for="pw">${esc(s.newPassword)}</label><input id="pw" name="password" type="password" autocomplete="new-password" minlength="8" required/></div>`;
 }
 
-export async function handleReset(req: Request): Promise<Response> {
+export async function handleReset(req: Request, env?: { DB?: D1Db }): Promise<Response> {
   const lang = langOf(req);
   const s = STR[lang];
   const url = new URL(req.url);
@@ -263,8 +289,20 @@ export async function handleReset(req: Request): Promise<Response> {
   }
   if (!password) return formAgain({ kind: 'error', title: s.missingPw, body: '' }, 400);
 
+  // Look the code up first: once it is used it is spent, and this is the fallback identity for the
+  // session revocation below when the reset response does not include the email.
+  const codeEmail = await verifyCodeEmail(code);
   const out = await firebase('resetPassword', { oobCode: code, newPassword: password });
   if (out.ok) {
+    // Changing the password ends every session that was signed in with the old one.
+    const account = out.email || codeEmail;
+    if (env?.DB && account) {
+      try {
+        await bumpSessionEpochByEmail(env.DB, account);
+      } catch {
+        // A failed bump must not hide the success page; the reset itself already happened.
+      }
+    }
     return render({ lang, title: s.doneTitle, sub: s.doneBody, panel: { kind: 'ok', title: s.doneTitle, body: s.doneBody }, links: `<a href="/login">${esc(s.toSignin)}</a>` });
   }
   if (out.code === 'EXPIRED_OOB_CODE') {

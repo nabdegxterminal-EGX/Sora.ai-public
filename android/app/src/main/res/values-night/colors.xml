@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark palette, used when the app is in dark mode or follows a dark system. -->
+    <color name="bg">#FF000000</color>
+    <color name="fg">#FFFFFFFF</color>
+    <color name="muted">#FF8A8A8A</color>
+    <color name="divider">#FF1E1E1E</color>
+    <color name="bubble_ai">#FF161616</color>
+    <color name="bubble_ai_stroke">#FF2A2A2A</color>
+    <color name="bubble_user">#FF1F1F1F</color>
+    <color name="danger">#FFFF6B6B</color>
+    <color name="surface_raised">#FF141414</color>
+    <color name="surface_stroke">#FF2A2A2A</color>
+    <color name="talk_bg">#FFFFFFFF</color>
+    <color name="talk_fg">#FF000000</color>
+    <color name="card">#FF161616</color>
+    <!-- The offline line above the conversation. Quiet, not an alarm. -->
+    <color name="offline_bg">#FF2A2113</color>
+    <color name="offline_fg">#FFE4C27A</color>
+</resources>
